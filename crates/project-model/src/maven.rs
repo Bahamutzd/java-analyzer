@@ -747,6 +747,8 @@ struct Resolver {
     missing: FxHashSet<MissingArtifact>,
     /// 遇到缺件的次数（同一个构件重复算）：判断某个模块有没有缺件用
     missing_hits: usize,
+    /// [`Resolver::relocate`] 的结果：(坐标, 版本) → relocation 之后的 (坐标, 版本)
+    relocations: FxHashMap<(Coord, String), (Coord, String)>,
 }
 
 impl Resolver {
@@ -819,7 +821,19 @@ impl Resolver {
     /// 构件 POM 里写了 `<distributionManagement><relocation>` 时，和 Maven 一样改按新坐标解析
     /// （老构件在仓库里只留一个指向新坐标的 POM）。relocation 没写的项沿用原来的；
     /// 坐标没变（只有 `<message>`）或绕成环时停下。
-    fn relocate(&self, coord: &Coord, version: &str) -> (Coord, String) {
+    ///
+    /// 每条依赖边都要问一次，结果按坐标缓存，免得同一个 POM 反复读、反复解析。
+    fn relocate(&mut self, coord: &Coord, version: &str) -> (Coord, String) {
+        let key = (coord.clone(), version.to_owned());
+        if let Some(relocated) = self.relocations.get(&key) {
+            return relocated.clone();
+        }
+        let relocated = self.follow_relocations(coord, version);
+        self.relocations.insert(key, relocated.clone());
+        relocated
+    }
+
+    fn follow_relocations(&self, coord: &Coord, version: &str) -> (Coord, String) {
         let mut coord = coord.clone();
         let mut version = version.to_owned();
         let mut visited = FxHashSet::default();
@@ -2034,6 +2048,7 @@ fn import_once(
         messages: Vec::new(),
         missing: FxHashSet::default(),
         missing_hits: 0,
+        relocations: FxHashMap::default(),
     };
     for pom in poms {
         if let Some(raw) = read_raw_pom(pom) {
@@ -2346,6 +2361,7 @@ mod tests {
             messages: Vec::new(),
             missing: FxHashSet::default(),
             missing_hits: 0,
+            relocations: FxHashMap::default(),
         }
     }
 
