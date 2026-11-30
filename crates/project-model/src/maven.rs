@@ -546,7 +546,8 @@ fn interpolate_dep(dep: &RawDep, properties: &FxHashMap<String, String>) -> RawD
         version: dep.version.as_ref().map(i),
         scope: dep.scope.as_ref().map(i),
         kind: dep.kind.clone(),
-        classifier: dep.classifier.as_ref().map(i),
+        // 和 Maven 一样把空的 classifier（常见于默认值为空的属性）当作没有 classifier
+        classifier: dep.classifier.as_ref().map(i).filter(|c| !c.is_empty()),
         optional: dep.optional.as_ref().map(i),
         exclusions: dep.exclusions.clone(),
         system_path: dep.system_path.as_ref().map(i),
@@ -3624,6 +3625,40 @@ The following files have been resolved:\n\
         // 硬性的单个版本和软性版本都不看仓库里有没有更高的
         assert_eq!(libs("[1.0]"), ["g:lib:1.0"]);
         assert_eq!(libs("1.0"), ["g:lib:1.0"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// classifier 插值后为空（属性默认值为空、只在某个 profile 里才赋值）时和 Maven 一样当作没有
+    /// classifier：找的是普通 jar；传递依赖也能对上根模块里不带 classifier 的
+    /// `dependencyManagement` 条目，用受管版本。
+    #[test]
+    fn empty_classifier_is_no_classifier() {
+        let dir = temp_dir("empty-classifier");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1", "");
+        install_version(&repo, "managed", "2", "");
+        install_version(
+            &repo,
+            "mid",
+            "1",
+            "<properties><c></c></properties><dependencies><dependency>\
+             <groupId>g</groupId><artifactId>managed</artifactId><version>3</version>\
+             <classifier>${c}</classifier></dependency></dependencies>",
+        );
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            "<properties><native.classifier></native.classifier></properties>\
+             <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+             <artifactId>managed</artifactId><version>2</version></dependency>\
+             </dependencies></dependencyManagement>\
+             <dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+             <version>1</version><classifier>${native.classifier}</classifier></dependency>\
+             <dependency><groupId>g</groupId><artifactId>mid</artifactId>\
+             <version>1</version></dependency></dependencies>",
+        );
+        assert_eq!(libs, ["g:lib:1", "g:mid:1", "g:managed:2"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
