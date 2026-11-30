@@ -1,8 +1,8 @@
 //! Maven 工程导入：直接解析 POM，在本地仓库里解析依赖。
 //!
 //! 实现的部分：父 POM 继承、属性插值、`dependencyManagement`、BOM import、scope、
-//! exclusion、最近者优先的版本仲裁、profile（`activeByDefault`，以及按 JDK 版本、操作系统、
-//! 属性取反、文件是否存在激活的）、多模块 reactor。
+//! exclusion、最近者优先的版本仲裁、构件 relocation、profile（`activeByDefault`，以及按 JDK 版本、
+//! 操作系统、属性取反、文件是否存在激活的）、多模块 reactor。
 //!
 //! 本地仓库缺的构件交给 `mvn` 下载（见 [`import`]）。
 //!
@@ -87,6 +87,15 @@ struct RawParent {
     relative_path: Option<String>,
 }
 
+/// `<distributionManagement><relocation>`：构件已经搬到别的坐标，Maven 解析时改按新坐标找。
+/// 没写的项沿用原来的坐标。
+#[derive(Clone, Debug, Default)]
+struct RawRelocation {
+    group: Option<String>,
+    artifact: Option<String>,
+    version: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct RawPom {
     parent: Option<RawParent>,
@@ -118,6 +127,8 @@ struct RawPom {
     toolchain_jdk: Option<String>,
     /// `<repositories>` 里的远程仓库：(id, url)
     repositories: Vec<(String, String)>,
+    /// `<distributionManagement><relocation>`
+    relocation: Option<RawRelocation>,
 }
 
 fn text(node: &XmlNode, name: &str) -> Option<String> {
@@ -284,6 +295,20 @@ fn read_raw_pom(path: &Path) -> Option<RawPom> {
         });
     }
     read_common(&root, &mut pom);
+    if let Some(relocation) = root.path(&["distributionManagement", "relocation"]) {
+        let relocation = RawRelocation {
+            group: text(relocation, "groupId"),
+            artifact: text(relocation, "artifactId"),
+            version: text(relocation, "version"),
+        };
+        // 只有 `<message>` 的 relocation 不改变坐标
+        if relocation.group.is_some()
+            || relocation.artifact.is_some()
+            || relocation.version.is_some()
+        {
+            pom.relocation = Some(relocation);
+        }
+    }
     if let Some(profiles) = root.child("profiles") {
         let dir = path.parent().unwrap_or(Path::new("."));
         let profiles: Vec<&XmlNode> = profiles.children_named("profile").collect();
@@ -791,6 +816,46 @@ impl Resolver {
         }
     }
 
+    /// 构件 POM 里写了 `<distributionManagement><relocation>` 时，和 Maven 一样改按新坐标解析
+    /// （老构件在仓库里只留一个指向新坐标的 POM）。relocation 没写的项沿用原来的；
+    /// 坐标没变（只有 `<message>`）或绕成环时停下。
+    fn relocate(&self, coord: &Coord, version: &str) -> (Coord, String) {
+        let mut coord = coord.clone();
+        let mut version = version.to_owned();
+        let mut visited = FxHashSet::default();
+        while visited.insert((coord.group.clone(), coord.artifact.clone(), version.clone())) {
+            let Some(raw) = read_raw_pom(&self.pom_for(&coord, &version)) else {
+                break;
+            };
+            let Some(relocation) = &raw.relocation else {
+                break;
+            };
+            let properties: FxHashMap<String, String> = raw.properties.into_iter().collect();
+            let resolve = |value: &str| interpolate(value, &properties);
+            let group = relocation
+                .group
+                .as_deref()
+                .map(resolve)
+                .unwrap_or_else(|| coord.group.clone());
+            let artifact = relocation
+                .artifact
+                .as_deref()
+                .map(resolve)
+                .unwrap_or_else(|| coord.artifact.clone());
+            let new_version = relocation
+                .version
+                .as_deref()
+                .map(resolve)
+                .unwrap_or_else(|| version.clone());
+            if group == coord.group && artifact == coord.artifact && new_version == version {
+                break;
+            }
+            coord = Coord { group, artifact };
+            version = new_version;
+        }
+        (coord, version)
+    }
+
     fn effective(&mut self, pom_path: &Path, depth: u32) -> Option<Arc<Effective>> {
         if let Some(cached) = self.cache.get(pom_path) {
             return cached.clone();
@@ -821,7 +886,14 @@ impl Resolver {
             let path = if local_matches {
                 local
             } else {
-                self.repo_pom(&p.group, &p.artifact, &p.version)
+                let (coord, version) = self.relocate(
+                    &Coord {
+                        group: p.group.clone(),
+                        artifact: p.artifact.clone(),
+                    },
+                    &p.version,
+                );
+                self.repo_pom(&coord.group, &coord.artifact, &version)
             };
             let parent = self.effective(&path, depth + 1);
             if parent.is_none() && !local_matches && !path.is_file() {
@@ -932,7 +1004,8 @@ impl Resolver {
             else {
                 continue;
             };
-            let path = self.pom_for(&bom.coord(), &version);
+            let (bom_coord, version) = self.relocate(&bom.coord(), &version);
+            let path = self.pom_for(&bom_coord, &version);
             match self.effective(&path, depth + 1) {
                 Some(imported) => {
                     for (key, managed) in &imported.managed {
@@ -1199,7 +1272,14 @@ impl Resolver {
         }
 
         while let Some(pending) = queue.pop_front() {
-            let coord = pending.dep.coord();
+            // 老构件在本地仓库里可能只有指向新坐标的 relocation POM：和 Maven 一样改按新坐标找
+            let (coord, version) = if pending.system_path.is_some()
+                || self.reactor.contains_key(&pending.dep.coord())
+            {
+                (pending.dep.coord(), pending.version.clone())
+            } else {
+                self.relocate(&pending.dep.coord(), &pending.version)
+            };
             let kind = pending.dep.kind.as_deref().unwrap_or("jar");
             // POM 和 jar 是不同的构件；`test-jar` 和同一模块的普通依赖也是不同的构件，
             // 但 `test-jar` 和带 `<classifier>tests</classifier>` 的 jar 是同一个构件
@@ -1228,7 +1308,7 @@ impl Resolver {
                 }
                 let version = match seen.index.and_then(|i| result.get(i)) {
                     Some(ResolvedDep::Library { version, .. }) => version.clone(),
-                    _ => pending.version.clone(),
+                    _ => version.clone(),
                 };
                 let winner = Pending {
                     exclusions: seen.exclusions.clone(),
@@ -1270,26 +1350,26 @@ impl Resolver {
                     test_jar,
                 });
             } else if kind != "pom" {
-                let dir = self.artifact_dir(&coord.group, &coord.artifact, &pending.version);
-                let stem = format!("{}-{}", coord.artifact, pending.version);
+                let dir = self.artifact_dir(&coord.group, &coord.artifact, &version);
+                let stem = format!("{}-{}", coord.artifact, version);
                 let suffix = artifact_suffix(&pending.dep);
                 let file = dir.join(format!("{stem}{suffix}"));
                 if file.is_file() {
                     if suffix.ends_with(".jar") {
                         let sources = dir.join(format!("{stem}-sources.jar"));
                         result.push(ResolvedDep::Library {
-                            name: format!("{}:{}:{}", coord.group, coord.artifact, pending.version),
+                            name: format!("{}:{}:{}", coord.group, coord.artifact, version),
                             jar: file,
                             sources: sources.is_file().then_some(sources),
                             scope: pending.scope,
-                            version: pending.version.clone(),
+                            version: version.clone(),
                         });
                     }
                 } else {
                     self.note_missing(MissingArtifact {
                         group: coord.group.clone(),
                         artifact: coord.artifact.clone(),
-                        version: pending.version.clone(),
+                        version: version.clone(),
                         kind: kind.to_owned(),
                         classifier: pending.dep.classifier.clone(),
                     });
@@ -1310,7 +1390,7 @@ impl Resolver {
                     direct: pending.direct,
                 },
             );
-            self.enqueue_transitives(root, &coord, &pending.version, &pending, &mut queue);
+            self.enqueue_transitives(root, &coord, &version, &pending, &mut queue);
         }
         result
     }
@@ -3528,6 +3608,127 @@ The following files have been resolved:\n\
         // 硬性的单个版本和软性版本都不看仓库里有没有更高的
         assert_eq!(libs("[1.0]"), ["g:lib:1.0"]);
         assert_eq!(libs("1.0"), ["g:lib:1.0"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 老坐标在仓库里只剩一个 `<relocation>` POM 时（`com.lowagie:itext:4.2.1`、
+    /// `org.hibernate:hibernate-validator` 都是这样），和 Maven 一样按新坐标找 jar，
+    /// 不能报“本地仓库里没有 …(jar)”。
+    #[test]
+    fn relocation_pom_resolves_the_relocated_artifact() {
+        let dir = temp_dir("relocation");
+        let repo = dir.join("repo");
+        write(
+            &repo.join("g/old/1/old-1.pom"),
+            "<project><groupId>g</groupId><artifactId>old</artifactId><version>1</version>\
+             <distributionManagement><relocation><groupId>h</groupId>\
+             <artifactId>new</artifactId><version>2</version></relocation>\
+             </distributionManagement></project>",
+        );
+        write(
+            &repo.join("h/new/2/new-2.pom"),
+            "<project><groupId>h</groupId><artifactId>new</artifactId><version>2</version></project>",
+        );
+        write(&repo.join("h/new/2/new-2.jar"), "");
+        // 经由传递依赖到达，和项目直接声明一样走 relocation
+        install_version(
+            &repo,
+            "mid",
+            "1",
+            &format!("<dependencies>{}</dependencies>", dep("old", "")),
+        );
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            "<dependencies><dependency><groupId>g</groupId><artifactId>mid</artifactId>\
+             <version>1</version></dependency></dependencies>",
+        );
+        assert_eq!(libs, ["g:mid:1", "h:new:2"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// relocation 没写版本时沿用原来的版本（`org.hibernate:hibernate-validator:6.2.5.Final`
+    /// 迁到 `org.hibernate.validator:hibernate-validator` 就是这种）。
+    #[test]
+    fn relocation_without_version_keeps_the_original_version() {
+        let dir = temp_dir("relocation-version");
+        let repo = dir.join("repo");
+        write(
+            &repo.join("g/old/1/old-1.pom"),
+            "<project><groupId>g</groupId><artifactId>old</artifactId><version>1</version>\
+             <distributionManagement><relocation><groupId>h</groupId>\
+             <artifactId>new</artifactId></relocation></distributionManagement></project>",
+        );
+        write(
+            &repo.join("h/new/1/new-1.pom"),
+            "<project><groupId>h</groupId><artifactId>new</artifactId><version>1</version></project>",
+        );
+        write(&repo.join("h/new/1/new-1.jar"), "");
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            "<dependencies><dependency><groupId>g</groupId><artifactId>old</artifactId>\
+             <version>1</version></dependency></dependencies>",
+        );
+        assert_eq!(libs, ["h:new:1"]);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// relocation 绕成环时停下（Maven 会报错），不无限循环。
+    #[test]
+    fn relocation_loop_terminates() {
+        let dir = temp_dir("relocation-loop");
+        let repo = dir.join("repo");
+        let relocate = |from: &str, to: &str| {
+            format!(
+                "<project><groupId>g</groupId><artifactId>{from}</artifactId><version>1</version>\
+                 <distributionManagement><relocation><groupId>g</groupId>\
+                 <artifactId>{to}</artifactId></relocation></distributionManagement></project>"
+            )
+        };
+        write(&repo.join("g/a/1/a-1.pom"), &relocate("a", "b"));
+        write(&repo.join("g/b/1/b-1.pom"), &relocate("b", "a"));
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            "<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>\
+             <version>1</version></dependency></dependencies>",
+        );
+        assert!(libs.is_empty());
+        assert_eq!(resolver.messages, ["本地仓库里没有 g:a:1 (jar)"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 父 POM 也是 relocation 时按新坐标读属性。
+    #[test]
+    fn relocated_parent_pom_is_followed() {
+        let dir = temp_dir("relocation-parent");
+        let repo = dir.join("repo");
+        write(
+            &repo.join("g/parent/1/parent-1.pom"),
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+             <packaging>pom</packaging><distributionManagement><relocation>\
+             <groupId>h</groupId><artifactId>parent</artifactId><version>2</version>\
+             </relocation></distributionManagement></project>",
+        );
+        write(
+            &repo.join("h/parent/2/parent-2.pom"),
+            "<project><groupId>h</groupId><artifactId>parent</artifactId><version>2</version>\
+             <packaging>pom</packaging><properties><v>2</v></properties></project>",
+        );
+        let root_pom = dir.join("app/pom.xml");
+        write(
+            &root_pom,
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+             <version>1</version><relativePath/></parent><artifactId>app</artifactId></project>",
+        );
+        let mut resolver = resolver(repo);
+        let eff = resolver.effective(&root_pom, 0).unwrap();
+        assert_eq!(eff.properties.get("v").map(String::as_str), Some("2"));
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
