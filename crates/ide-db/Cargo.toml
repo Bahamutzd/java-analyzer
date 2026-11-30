@@ -8,7 +8,6 @@ license.workspace = true
 rayon.workspace = true
 base-db.workspace = true
 classfile.workspace = true
-fst.workspace = true
 hir.workspace = true
 rustc-hash.workspace = true
 salsa.workspace = true
@@ -17,3 +16,7 @@ smol_str.workspace = true
 syntax.workspace = true
 tracing.workspace = true
 vfs.workspace = true
+
+[dev-dependencies]
+# 只用于测试里对照旧的 FST 实现
+fst.workspace = true

@@ -1,6 +1,6 @@
 //! 按名字检索符号的索引（`workspace/symbol`、未导入类型的补全）。
 //!
-//! 名字小写后放进 FST，查询时用"子序列"自动机在 FST 上筛出候选，再用
+//! 名字小写后按字典序排好，查询时顺序扫一遍，用"子序列"规则筛出候选，再用
 //! [`fuzzy_score`] 打分排序。两个索引分开建立：
 //! - 源码符号：类、字段、方法；任何文件的签名变化后惰性重建；
 //! - 二进制类：依赖和 JDK 里的公开类；只在类路径变化时重建。
@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use base_db::{workspace, Db, SourceFile};
 use classfile::access;
-use fst::{IntoStreamer, Streamer};
 use hir::{item_tree, ClassId, Definition, FieldId, MethodId, Modifiers};
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
@@ -18,8 +17,11 @@ use crate::{fuzzy::fuzzy_score, SymbolKind};
 
 /// 名字 → 条目 的模糊检索结构。
 pub struct NameIndex<T> {
-    map: fst::Map<Vec<u8>>,
-    /// 按小写名字排序；FST 的值是 `(起始下标 << 32) | 个数`
+    /// 所有小写名字首尾相接；第 `i` 个名字是 `lowercased[offsets[i]..offsets[i + 1]]`
+    /// （全部名字的总长远小于 `u32::MAX` 字节）
+    lowercased: Vec<u8>,
+    offsets: Vec<u32>,
+    /// 按小写名字排序；小写形式相同的挨在一起
     entries: Vec<(SmolStr, T)>,
 }
 
@@ -31,24 +33,22 @@ impl<T> NameIndex<T> {
             .collect();
         keyed.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut builder = fst::MapBuilder::memory();
-        let mut start = 0;
-        while start < keyed.len() {
-            let mut end = start + 1;
-            while end < keyed.len() && keyed[end].0 == keyed[start].0 {
-                end += 1;
-            }
-            let value = ((start as u64) << 32) | (end - start) as u64;
-            // 键已按字节序排好且去重，插入不会失败
-            let _ = builder.insert(keyed[start].0.as_bytes(), value);
-            start = end;
+        let mut lowercased = Vec::new();
+        let mut offsets = Vec::with_capacity(keyed.len() + 1);
+        offsets.push(0);
+        for (key, _, _) in &keyed {
+            lowercased.extend_from_slice(key.as_bytes());
+            offsets.push(lowercased.len() as u32);
         }
-        let map = builder.into_map();
         let entries = keyed
             .into_iter()
             .map(|(_, name, item)| (name, item))
             .collect();
-        NameIndex { map, entries }
+        NameIndex {
+            lowercased,
+            offsets,
+            entries,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -64,27 +64,40 @@ impl<T> NameIndex<T> {
     }
 
     /// 模糊检索，按分数从高到低返回至多 `limit` 条。
+    ///
+    /// 候选是小写名字按顺序包含查询的各个字节（子序列）的条目。这里顺序扫描：子序列查询
+    /// 没法剪枝（每个字节都可能出现在任何位置），在 FST 上走自动机等于把整个 FST 走一遍，
+    /// 比直接扫一遍排好序的名字慢得多。
     pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, &T)> {
         if query.is_empty() {
             return Vec::new();
         }
-        let lower = query.to_lowercase();
-        let automaton = fst::automaton::Subsequence::new(&lower);
-        let mut stream = self.map.search(automaton).into_stream();
+        let lower = query.to_lowercase().into_bytes();
         let mut res = Vec::new();
-        while let Some((_, value)) = stream.next() {
-            let start = (value >> 32) as usize;
-            let len = (value & 0xffff_ffff) as usize;
-            for (name, item) in &self.entries[start..start + len] {
-                if let Some(score) = fuzzy_score(query, name) {
-                    res.push((score, name, item));
-                }
+        for (i, (name, item)) in self.entries.iter().enumerate() {
+            let key = &self.lowercased[self.offsets[i] as usize..self.offsets[i + 1] as usize];
+            if !contains_in_order(key, &lower) {
+                continue;
+            }
+            if let Some(score) = fuzzy_score(query, name) {
+                res.push((score, name, item));
             }
         }
         res.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         res.truncate(limit);
         res
     }
+}
+
+/// `needle` 的各个字节按顺序出现在 `haystack` 里（中间可以隔着别的字节）。
+fn contains_in_order(mut haystack: &[u8], needle: &[u8]) -> bool {
+    for &byte in needle {
+        let Some(at) = haystack.iter().position(|&b| b == byte) else {
+            return false;
+        };
+        haystack = &haystack[at + 1..];
+    }
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,6 +462,7 @@ pub fn search_symbols(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fst::{IntoStreamer, Streamer};
 
     #[test]
     fn name_index_groups_case_insensitive_duplicates() {
@@ -473,5 +487,135 @@ mod tests {
             .collect();
         assert_eq!(hits, vec![1, 3]);
         assert!(index.search("", 10).is_empty());
+    }
+
+    /// 原来的实现：在 FST 上走子序列自动机。留作对照。
+    fn fst_reference(
+        items: Vec<(SmolStr, usize)>,
+        queries: &[&str],
+        limit: usize,
+    ) -> Vec<Vec<(i32, String, usize)>> {
+        let mut keyed: Vec<(String, SmolStr, usize)> = items
+            .into_iter()
+            .map(|(name, item)| (name.to_lowercase(), name, item))
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut builder = fst::MapBuilder::memory();
+        let mut start = 0;
+        while start < keyed.len() {
+            let mut end = start + 1;
+            while end < keyed.len() && keyed[end].0 == keyed[start].0 {
+                end += 1;
+            }
+            let value = ((start as u64) << 32) | (end - start) as u64;
+            let _ = builder.insert(keyed[start].0.as_bytes(), value);
+            start = end;
+        }
+        let map = builder.into_map();
+        let entries: Vec<(SmolStr, usize)> = keyed
+            .into_iter()
+            .map(|(_, name, item)| (name, item))
+            .collect();
+
+        queries
+            .iter()
+            .map(|query| {
+                if query.is_empty() {
+                    return Vec::new();
+                }
+                let lower = query.to_lowercase();
+                let mut stream = map
+                    .search(fst::automaton::Subsequence::new(&lower))
+                    .into_stream();
+                let mut res = Vec::new();
+                while let Some((_, value)) = stream.next() {
+                    let start = (value >> 32) as usize;
+                    let len = (value & 0xffff_ffff) as usize;
+                    for (name, item) in &entries[start..start + len] {
+                        if let Some(score) = fuzzy_score(query, name) {
+                            res.push((score, name.to_string(), *item));
+                        }
+                    }
+                }
+                res.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                res.truncate(limit);
+                res
+            })
+            .collect()
+    }
+
+    /// 候选、顺序都和在 FST 上走子序列自动机时一样：大小写混写、小写后重名、非 ASCII 的名字
+    /// 都要比到；截断前的完整结果和截断后的都要比。
+    #[test]
+    fn search_agrees_with_the_fst_subsequence_automaton() {
+        let names = [
+            "List",
+            "list",
+            "LIST",
+            "ArrayList",
+            "LinkedList",
+            "EventListener",
+            "ActionListener",
+            "MListener",
+            "Map",
+            "HashMap",
+            "SortedMap",
+            "Entry",
+            "_entry",
+            "entry0",
+            "Étude",
+            "étude",
+            "Ünïcödé",
+            "Straße",
+            "STRASSE",
+            "İstanbul",
+            "json_parser",
+            "$HOME",
+            "x",
+            "abc",
+            "acb",
+            "cab",
+        ];
+        let items: Vec<(SmolStr, usize)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (SmolStr::new(*name), i))
+            .collect();
+        let index = NameIndex::build(items.clone());
+        let queries = [
+            "", "l", "L", "li", "LI", "lst", "LST", "list", "LIST", "mp", "MP", "e", "E", "ntry",
+            "NTRY", "é", "É", "ü", "ss", "ı", "I", "json", "$", "x", "X", "abc", "cba", "ac", "bc",
+            "0", "__",
+        ];
+        for limit in [3, 1000] {
+            let expected = fst_reference(items.clone(), &queries, limit);
+            for (query, expected) in queries.iter().zip(expected) {
+                let actual: Vec<(i32, String, usize)> = index
+                    .search(query, limit)
+                    .into_iter()
+                    .map(|(score, name, item)| (score, name.to_string(), *item))
+                    .collect();
+                assert_eq!(actual, expected, "query {query:?}, limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn contains_in_order_requires_the_bytes_in_that_order() {
+        assert!(contains_in_order(b"", b""));
+        assert!(!contains_in_order(b"", b"a"));
+        assert!(contains_in_order(b"arraylist", b""));
+        assert!(contains_in_order(b"arraylist", b"alist"));
+        assert!(contains_in_order(b"arraylist", b"alis"));
+        assert!(!contains_in_order(b"arraylist", b"alla"));
+        assert!(!contains_in_order(b"list", b"lists"));
+        // 每个查询字节用掉一个不同的名字字节，不能重复用同一个
+        assert!(!contains_in_order(b"a", b"aa"));
+        assert!(contains_in_order(b"aa", b"aa"));
+        assert!(contains_in_order(b"abcabc", b"acb"));
+        assert!(!contains_in_order(b"abc", b"cba"));
+        // 按字节比，不看字符边界
+        assert!(contains_in_order(&[0xc3, 0x83, 0xc2, 0xa9], &[0xc3, 0xa9]));
     }
 }
