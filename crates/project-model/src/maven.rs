@@ -336,10 +336,35 @@ fn read_raw_pom(path: &Path) -> Option<RawPom> {
             triggered
         };
         for profile in active {
+            let (deps, managed) = (pom.deps.len(), pom.managed.len());
             read_common(profile, &mut pom);
+            merge_profile_deps(&mut pom.deps, deps);
+            merge_profile_deps(&mut pom.managed, managed);
         }
     }
     Some(pom)
+}
+
+/// `deps[start..]` 是刚从 profile 读到的依赖声明。和 Maven 注入 profile 一样，与已有声明
+/// （同一 groupId、artifactId、type、classifier）重复的合并进去，profile 里写了的项优先；
+/// 其余的追加在后面。
+fn merge_profile_deps(deps: &mut Vec<RawDep>, start: usize) {
+    for dep in deps.split_off(start) {
+        let key = dep.managed_key();
+        let Some(existing) = deps.iter_mut().find(|d| d.managed_key() == key) else {
+            deps.push(dep);
+            continue;
+        };
+        existing.version = dep.version.or(existing.version.take());
+        existing.scope = dep.scope.or(existing.scope.take());
+        existing.optional = dep.optional.or(existing.optional.take());
+        existing.system_path = dep.system_path.or(existing.system_path.take());
+        for exclusion in dep.exclusions {
+            if !existing.exclusions.contains(&exclusion) {
+                existing.exclusions.push(exclusion);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -2457,6 +2482,42 @@ mod tests {
         ));
         assert_eq!(value().as_deref(), Some("file"));
         ACTIVATION_JDK.with(|v| v.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 激活的 profile 里的 `<dependencyManagement>` / `<dependencies>` 和工程本身的声明是同一个构件时，
+    /// 合并进去且 profile 里写了的项优先（`org.xmlunit:xmlunit-parent` 在按 JDK 激活的 profile 里
+    /// 覆盖了 `mockito-core` 的受管版本），不是留下工程本身的那条。
+    #[test]
+    fn active_profile_overrides_same_dependency_declarations() {
+        let dir = temp_dir("profile-managed");
+        let repo = dir.join("repo");
+        for (artifact, version) in [("lib", "1"), ("lib", "2"), ("other", "1"), ("other", "3")] {
+            install_version(&repo, artifact, version, "");
+        }
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            "<dependencyManagement><dependencies>\
+             <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1</version></dependency>\
+             </dependencies></dependencyManagement>\
+             <dependencies>\
+             <dependency><groupId>g</groupId><artifactId>lib</artifactId></dependency>\
+             <dependency><groupId>g</groupId><artifactId>other</artifactId><version>1</version>\
+             <scope>test</scope></dependency>\
+             </dependencies>\
+             <profiles><profile><id>newer</id>\
+             <activation><activeByDefault>true</activeByDefault></activation>\
+             <dependencyManagement><dependencies>\
+             <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>2</version></dependency>\
+             </dependencies></dependencyManagement>\
+             <dependencies>\
+             <dependency><groupId>g</groupId><artifactId>other</artifactId><version>3</version></dependency>\
+             </dependencies>\
+             </profile></profiles>",
+        );
+        assert_eq!(libs, ["g:lib:2", "g:other:3"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
