@@ -3315,4 +3315,125 @@ class Main {
             ],
         );
     }
+
+    #[test]
+    fn subclass_of_lombok_superclass_reports_unresolved_name() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {}
+//- /app/BaseWithNested.java
+package app;
+import lombok.Data;
+public class BaseWithNested {
+    @Data
+    public static class Nested {
+        private String x;
+    }
+}
+//- /app/SubOfNested.java
+package app;
+public class SubOfNested extends BaseWithNested {
+    void method() {
+        Object value = undefinedNested;
+    }
+}
+//- /app/BaseQualifiedNested.java
+package app;
+public class BaseQualifiedNested {
+    @lombok.Data
+    public static class Nested {
+        private String x;
+    }
+}
+//- /app/SubOfQualifiedNested.java
+package app;
+public class SubOfQualifiedNested extends BaseQualifiedNested {
+    void method() {
+        Object value = undefinedQualifiedNested;
+    }
+}
+//- /app/BaseAnnotated.java
+package app;
+import lombok.Builder;
+import lombok.Data;
+@Builder
+@Data
+public class BaseAnnotated {
+    private String x;
+}
+//- /app/SubOfAnnotated.java
+package app;
+public class SubOfAnnotated extends BaseAnnotated {
+    void method() {
+        Object value = undefinedAnnotated;
+        Object ok = BaseAnnotatedBuilder.class;
+        missingLombokMethod();
+    }
+}
+//- /app/BaseQualified.java
+package app;
+@lombok.Builder
+@lombok.Data
+public class BaseQualified {
+    private String x;
+}
+//- /app/SubOfQualified.java
+package app;
+public class SubOfQualified extends BaseQualified {
+    void method() {
+        Object value = undefinedQualified;
+    }
+}
+//- /app/SubOfUnresolved.java
+package app;
+public class SubOfUnresolved extends MissingSuper {
+    void method() {
+        Object value = suppressedByMissingSuper;
+    }
+}
+//- /app/SubWithUnresolvedStaticImport.java
+package app;
+import static missing.Util.*;
+public class SubWithUnresolvedStaticImport extends BaseAnnotated {
+    void method() {
+        Object value = suppressedByStaticImport;
+    }
+}
+//- /app/SubImportingLombok.java
+package app;
+import lombok.Data;
+public class SubImportingLombok extends BaseAnnotated {
+    void method() {
+        Object value = suppressedByOwnLombokImport;
+    }
+}
+"#,
+        );
+        let unresolved_names: Vec<(&str, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::UnresolvedName)
+            .map(|(path, _, text)| (path.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(
+            unresolved_names,
+            [
+                ("/app/SubOfNested.java", "undefinedNested"),
+                ("/app/SubOfQualifiedNested.java", "undefinedQualifiedNested"),
+                ("/app/SubOfAnnotated.java", "undefinedAnnotated"),
+                ("/app/SubOfQualified.java", "undefinedQualified"),
+            ],
+            "{errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|(_, code, _)| *code == DiagnosticCode::UnresolvedMethod),
+            "unqualified method calls on a Lombok superclass should stay suppressed: {errors:?}"
+        );
+    }
 }

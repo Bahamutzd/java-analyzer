@@ -319,8 +319,23 @@ fn method_flags(cx: &InferCtx<'_>, method: MethodId) -> Modifiers {
     crate::lower::method_flags(cx.db, method).unwrap_or_default()
 }
 
+/// 类及其所有祖先的声明父类型是否都解析成功。
+/// 按类缓存：只读追踪查询（[`InferCtx::hierarchy_is_resolved`] 读它）。
+#[salsa::tracked]
+fn hierarchy_resolved(db: &dyn base_db::Db, _ws: base_db::Workspace, class: ClassId) -> bool {
+    std::iter::once(class)
+        .chain(all_supers(db, class).iter().copied())
+        .all(|c| {
+            let Some(data) = class_header(db, c) else {
+                return false;
+            };
+            let declared = data.superclass.iter().count() + data.interfaces.len();
+            class_supertypes(db, c).len() == declared
+        })
+}
+
 /// 类及其所有祖先是否都解析成功，并且都不依赖会凭空生成成员的工具。
-/// 按类缓存：每次构造、每个解析不了的名字、每次重载决议的排除检查都要问一遍。
+/// 按类缓存：每次构造、每个解析不了的方法调用、每次重载决议的排除检查都要问一遍。
 /// 只读追踪查询，可以放心缓存（[`InferCtx::hierarchy_is_reliable`] 读它）。
 #[salsa::tracked]
 fn hierarchy_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: ClassId) -> bool {
@@ -892,7 +907,7 @@ impl InferCtx<'_> {
         if self.local_type_names.contains(&name) {
             return Value::Ty(Ty::Unknown);
         }
-        if self.can_report_unqualified() {
+        if self.can_report_unqualified(false) {
             self.diagnostic(range, InferDiagnosticKind::UnresolvedName { name });
         }
         Value::Ty(Ty::Unknown)
@@ -1013,6 +1028,11 @@ impl InferCtx<'_> {
 
     // ---- 诊断的前提条件 ----
 
+    /// 类及其所有祖先的声明父类型是否都解析成功。
+    fn hierarchy_is_resolved(&self, class: ClassId) -> bool {
+        hierarchy_resolved(self.db, base_db::workspace(self.db), class)
+    }
+
     /// 类及其所有祖先是否都解析成功，并且都不依赖会凭空生成成员的工具。
     /// 只有这样，"找不到成员"才是确定的。
     pub(super) fn hierarchy_is_reliable(&self, class: ClassId) -> bool {
@@ -1041,13 +1061,23 @@ impl InferCtx<'_> {
         }
     }
 
-    /// 不带限定符的名字找不到时能否报错：所有可能提供它的地方都必须是确定的。
-    fn can_report_unqualified(&self) -> bool {
+    /// 不带限定符的名字或调用找不到时能否报错：所有可能提供它的地方都必须是确定的。
+    /// `require_no_lombok` 为 `false` 时只要求继承链完整（用于解析简单名：父类的 Lombok
+    /// 注解不会凭空引入子类可见的未知变量）；为 `true` 时额外要求继承链里不涉及 Lombok
+    /// （用于无限定方法调用）。
+    fn can_report_unqualified(&self, require_no_lombok: bool) -> bool {
         if self.suppress_unresolved {
             return false;
         }
+        let ok = |class: ClassId| {
+            if require_no_lombok {
+                self.hierarchy_is_reliable(class)
+            } else {
+                self.hierarchy_is_resolved(class)
+            }
+        };
         let frames_ok = self.frames.iter().all(|frame| match &frame.this_ty {
-            Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
+            Ty::Class(class, _) => ok(*class),
             _ => false,
         });
         if !frames_ok {
@@ -1055,7 +1085,7 @@ impl InferCtx<'_> {
         }
         let mut outer = self.outer_class(self.class);
         while let Some(class) = outer {
-            if !self.hierarchy_is_reliable(class) {
+            if !ok(class) {
                 return false;
             }
             outer = self.outer_class(class);
@@ -1261,7 +1291,7 @@ impl InferCtx<'_> {
             let can_report = match &receiver_ty {
                 Some(ty) if self.in_local_class_with_this(ty) => false,
                 Some(ty) => self.can_report_missing_member(ty),
-                None => self.can_report_unqualified(),
+                None => self.can_report_unqualified(true),
             };
             if can_report {
                 let receiver = receiver_ty.map(|ty| ty.display(db));
@@ -1276,7 +1306,7 @@ impl InferCtx<'_> {
         let candidates_complete = match &receiver_ty {
             Some(ty) if self.in_local_class_with_this(ty) => false,
             Some(ty) => self.can_report_missing_member(ty),
-            None => self.can_report_unqualified(),
+            None => self.can_report_unqualified(true),
         };
         self.report_inapplicable = candidates_complete.then(|| name.clone());
         let call_receiver = match (&receiver_expr, &receiver_ty) {
