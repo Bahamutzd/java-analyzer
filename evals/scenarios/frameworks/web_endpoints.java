@@ -48,6 +48,17 @@ public class UserController {
     @RequestMapping("/any")
     public String /*@any*/any() { return ""; }
 
+    @GetMapping("/joined" + "/path")
+    public String /*@joined*/joined() { return ""; }
+
+    static final boolean LIVE = true;
+
+    @GetMapping(LIVE ? "/live" : "/live" + "/preview")
+    public String /*@live*/live() { return ""; }
+
+    @GetMapping({"/first", "/second"})
+    public String /*@either*/either() { return ""; }
+
     public String notAnEndpoint() { return ""; }
 }
 //- /app/OrderResource.java
@@ -75,4 +86,8 @@ public class OrderResource {
 //? symbol "/any" "ANY /api/users/any" any
 //? symbol "/orders" "GET /orders/{id}/items" items
 //? symbol "/orders" "GET /orders" orders
+//? symbol "/joined" "GET /api/users/joined/path" joined
+//? symbol "/live" "GET /api/users/live" live
+//? symbol "/first" "GET /api/users/first" either
+//? symbol "/second" "GET /api/users/second" either
 //? diag none

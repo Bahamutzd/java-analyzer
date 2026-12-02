@@ -108,12 +108,61 @@ pub(crate) fn annotations(node: &SyntaxNode) -> Vec<(String, ast::Annotation)> {
         .unwrap_or_default()
 }
 
+/// 节点里的字符串值。整个属性值（或数组里的一个元素）是只由字符串字面量拼成的 `"/a" + "/b"`
+/// 时它是一个值；别的表达式里的字面量各算一个。
 fn string_literals(node: &SyntaxNode) -> Vec<String> {
-    node.descendants_with_tokens()
-        .filter_map(|e| e.into_token())
-        .filter(|t| t.kind() == SyntaxKind::STRING_LITERAL)
-        .map(|t| t.text().trim_matches('"').to_owned())
-        .collect()
+    let mut res = Vec::new();
+    let mut walk = node.preorder_with_tokens();
+    while let Some(event) = walk.next() {
+        match event {
+            syntax::WalkEvent::Enter(syntax::NodeOrToken::Node(node)) => {
+                let whole_value = node.kind() == SyntaxKind::BINARY_EXPR
+                    && node
+                        .ancestors()
+                        .skip(1)
+                        .find(|a| a.kind() != SyntaxKind::PAREN_EXPR)
+                        .is_some_and(|a| {
+                            matches!(
+                                a.kind(),
+                                SyntaxKind::ANNOTATION_ARG | SyntaxKind::ARRAY_INITIALIZER
+                            )
+                        });
+                if let Some(text) = ast::Expr::cast(node)
+                    .filter(|_| whole_value)
+                    .and_then(|expr| literal_concat(&expr))
+                {
+                    res.push(text);
+                    walk.skip_subtree();
+                }
+            }
+            syntax::WalkEvent::Enter(syntax::NodeOrToken::Token(token))
+                if token.kind() == SyntaxKind::STRING_LITERAL =>
+            {
+                res.push(token.text().trim_matches('"').to_owned());
+            }
+            _ => {}
+        }
+    }
+    res
+}
+
+/// `"/a" + ("/b" + "/c")` 拼出来的字符串；有一项不是字符串字面量就是 `None`。带转义的字面量
+/// （包括 text block）也是 `None`：这里不按 Java 的规则解码，拼起来的原文可能是另一个转义。
+fn literal_concat(expr: &ast::Expr) -> Option<String> {
+    match expr {
+        ast::Expr::Literal(literal) => {
+            let token = literal.token()?;
+            let text = token.text();
+            let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+            (token.kind() == SyntaxKind::STRING_LITERAL && !inner.contains(['\\', '"']))
+                .then(|| inner.to_owned())
+        }
+        ast::Expr::ParenExpr(paren) => literal_concat(&paren.expr()?),
+        ast::Expr::BinaryExpr(binary) if binary.op_kind() == Some(SyntaxKind::PLUS) => {
+            Some(literal_concat(&binary.lhs()?)? + &literal_concat(&binary.rhs()?)?)
+        }
+        _ => None,
+    }
 }
 
 fn literal_ranges(node: &SyntaxNode) -> Vec<TextRange> {
@@ -1081,7 +1130,30 @@ pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{join_path, match_score, segments, url_path};
+    use super::{attribute_strings, join_path, match_score, segments, url_path};
+    use syntax::ast::{self, AstNode};
+
+    fn values(arg: &str) -> Vec<String> {
+        let source = format!("@A({arg}) class C {{}}");
+        let parse = ast::CompilationUnit::parse(&source);
+        let annotation = parse
+            .syntax_node()
+            .descendants()
+            .find_map(ast::Annotation::cast)
+            .unwrap();
+        attribute_strings(&annotation, &["value"])
+    }
+
+    #[test]
+    fn joins_whole_values_of_plain_string_literals() {
+        assert_eq!(values(r#""/a" + "/b""#), ["/a/b"]);
+        assert_eq!(values(r#"value = {"/a" + ("/b"), "/c"}"#), ["/a/b", "/c"]);
+        // 不是整个属性值，或者带转义：和以前一样每个字面量各算一个
+        assert_eq!(values(r#"c ? "/x" : "/y" + "/z""#), ["/x", "/y", "/z"]);
+        assert_eq!(values(r#"P + "/a" + "/b""#), ["/a", "/b"]);
+        assert_eq!(values(r#""/oct/\12" + "3""#).len(), 2);
+        assert_eq!(values(r#""a\"" + "b""#).len(), 2);
+    }
 
     #[test]
     fn joins_prefix_and_path() {
