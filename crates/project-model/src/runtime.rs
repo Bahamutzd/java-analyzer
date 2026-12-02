@@ -21,8 +21,9 @@ pub struct RuntimeClassPath {
 
 /// 模块 `module` 运行时的类路径。`test` 为真时带上测试输出目录和 test scope 的依赖。
 ///
-/// 和 Maven 一样，依赖模块的 test / provided scope 依赖不传递；不是测试时，模块自己的
-/// provided 依赖也不在里面（由运行环境提供）。模块的依赖已经是传递闭包时
+/// 和 Maven 一样，依赖模块的 test / provided scope 依赖不传递。模块自己的 provided 依赖不是测试时
+/// 也在里面：从编辑器里直接启动时没有容器替它提供（`mvn spring-boot:run` 同样带上它们）。
+/// 模块的依赖已经是传递闭包时
 /// （[`ModuleData::transitive_dependencies`]）只用它自己的，不展开依赖模块的依赖：
 /// 闭包里没有的是被排除的或者 optional 的。否则展开依赖模块的依赖，
 /// 依赖模块又带进来的同一个构件（`group:artifact` 和 classifier 相同）的其他版本不再加入，
@@ -76,7 +77,8 @@ fn runtime_class_path_in(
         for dep in &graph.module(current).dependencies {
             let wanted = match dep.scope {
                 Scope::Compile | Scope::Runtime => true,
-                Scope::Test | Scope::Provided => test && current == module,
+                Scope::Provided => current == module,
+                Scope::Test => test && current == module,
             };
             if !wanted || !seen.insert(dep.target) {
                 continue;
@@ -346,7 +348,7 @@ pub(crate) mod tests {
                 })
                 .collect()
         };
-        // 运行：app 自己的 provided、test 不在；core 的 guava 31、kit 2 的 tests、rt 2 被
+        // 运行：app 自己的 provided 在、test 不在；core 的 guava 31、kit 2 的 tests、rt 2 被
         // app 的版本盖过；core 的 provided、test 不传递；core 自己的 jar 不和输出目录重复
         assert_eq!(
             names(false),
@@ -354,6 +356,7 @@ pub(crate) mod tests {
                 "app/target/classes",
                 "core/target/classes",
                 "repo/g/guava/32/guava-32.jar",
+                "repo/g/servlet/1/servlet-1.jar",
                 "repo/g/kit/1/kit-1.jar",
                 "repo/g/kit/1/kit-1-tests.jar",
                 "repo/org/x/rt/1/rt-1.jar",
