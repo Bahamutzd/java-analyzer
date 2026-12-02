@@ -564,9 +564,11 @@ struct Effective {
     /// 对父 POM 里写的依赖和受管版本、以及父 POM 导入哪个版本的 BOM 都生效
     raw_deps: Vec<RawDep>,
     raw_managed: Vec<RawDep>,
+    /// `<build>` 里的 `sourceDirectory`、`testSourceDirectory`、`directory`、`outputDirectory`、
+    /// `testOutputDirectory`，没插值的原文。和依赖一样先继承、用到时再用模块自己的属性插值：
+    /// 父 POM 里写的 `${project.basedir}/custom` 对子模块是子模块目录下的 `custom`
     source_dir: Option<String>,
     test_source_dir: Option<String>,
-    /// `<build>` 里的 `directory`、`outputDirectory`、`testOutputDirectory`
     build_dir: Option<String>,
     output_dir: Option<String>,
     test_output_dir: Option<String>,
@@ -1127,19 +1129,15 @@ impl Resolver {
             .iter()
             .map(|dep| interpolate_dep(dep, &eff.properties))
             .collect();
-        if let Some(dir) = &raw.source_dir {
-            eff.source_dir = Some(interpolate(dir, &eff.properties));
-        }
-        if let Some(dir) = &raw.test_source_dir {
-            eff.test_source_dir = Some(interpolate(dir, &eff.properties));
-        }
         for (raw_dir, eff_dir) in [
+            (&raw.source_dir, &mut eff.source_dir),
+            (&raw.test_source_dir, &mut eff.test_source_dir),
             (&raw.build_dir, &mut eff.build_dir),
             (&raw.output_dir, &mut eff.output_dir),
             (&raw.test_output_dir, &mut eff.test_output_dir),
         ] {
             if let Some(dir) = raw_dir {
-                *eff_dir = Some(interpolate(dir, &eff.properties));
+                *eff_dir = Some(dir.clone());
             }
         }
 
@@ -1627,7 +1625,10 @@ fn collect_reactor(pom_path: &Path, out: &mut Vec<PathBuf>) {
 
 fn source_roots(eff: &Effective) -> Vec<SourceRoot> {
     let resolve = |configured: &Option<String>, default: &str| {
-        let path = PathBuf::from(configured.as_deref().unwrap_or(default));
+        let path = PathBuf::from(configured.as_deref().map_or_else(
+            || default.to_owned(),
+            |dir| interpolate(dir, &eff.properties),
+        ));
         if path.is_absolute() {
             path
         } else {
@@ -1671,16 +1672,16 @@ fn output_dirs(eff: &Effective) -> Vec<SourceRoot> {
             eff.dir.join(path)
         }
     };
-    let basedir = eff.dir.to_string_lossy().into_owned();
-    let expand = |value: &str| {
-        value
-            .replace("${project.basedir}", &basedir)
-            .replace("${basedir}", &basedir)
-    };
-    let build_dir = absolute(expand(eff.build_dir.as_deref().unwrap_or("target")));
+    let build_dir = absolute(interpolate(
+        eff.build_dir.as_deref().unwrap_or("target"),
+        &eff.properties,
+    ));
     let build_dir_text = build_dir.to_string_lossy().into_owned();
     let resolve = |configured: &Option<String>, default: &str| match configured {
-        Some(dir) => absolute(expand(dir).replace("${project.build.directory}", &build_dir_text)),
+        Some(dir) => absolute(interpolate(
+            &dir.replace("${project.build.directory}", &build_dir_text),
+            &eff.properties,
+        )),
         None => build_dir.join(default),
     };
     vec![
@@ -3302,6 +3303,46 @@ mod tests {
                 "{build}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 父 POM 的 `<build>` 里用 `${project.basedir}` / `${basedir}` 写的目录对子模块是子模块下的目录
+    /// （Maven 先继承、再按子模块插值），不是父 POM 所在的目录。
+    #[test]
+    fn inherited_build_directories_use_the_child_basedir() {
+        let dir = temp_dir("inherited-build-dirs");
+        write(
+            &dir.join("pom.xml"),
+            "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+             <packaging>pom</packaging><modules><module>child</module></modules>\
+             <build><sourceDirectory>${basedir}/src/java</sourceDirectory>\
+             <directory>${project.basedir}/custom</directory>\
+             <testOutputDirectory>${basedir}/tests-out</testOutputDirectory>\
+             </build></project>",
+        );
+        let child = dir.join("child");
+        write(
+            &child.join("pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+             <version>1</version></parent><artifactId>child</artifactId></project>",
+        );
+        std::fs::create_dir_all(child.join("src/java")).unwrap();
+        let mut resolver = resolver(dir.join("repo"));
+        let eff = resolver.effective(&child.join("pom.xml"), 0).unwrap();
+        assert_eq!(
+            output_dirs(&eff)
+                .into_iter()
+                .map(|d| d.path)
+                .collect::<Vec<_>>(),
+            [child.join("custom/classes"), child.join("tests-out")]
+        );
+        assert_eq!(
+            source_roots(&eff)
+                .into_iter()
+                .map(|r| r.path)
+                .collect::<Vec<_>>(),
+            [child.join("src/java")]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
