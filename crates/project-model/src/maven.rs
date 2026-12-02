@@ -1050,10 +1050,10 @@ impl Resolver {
             eff.properties
                 .insert("project.parent.groupId".into(), p.group.clone());
         }
-        eff.properties.insert(
-            "project.basedir".into(),
-            eff.dir.to_string_lossy().into_owned(),
-        );
+        let basedir = eff.dir.to_string_lossy().into_owned();
+        eff.properties
+            .insert("project.basedir".into(), basedir.clone());
+        eff.properties.insert("basedir".into(), basedir);
 
         // 自己声明的 dependencyManagement 覆盖继承来的；BOM 只补缺（先导入的优先，子模块的在前）
         eff.raw_managed.splice(0..0, raw.managed.iter().cloned());
@@ -2801,6 +2801,47 @@ mod tests {
         );
         // 磁盘上没有的 system jar 不当作本地仓库缺的构件，不会为它跑 Maven
         assert!(resolver.missing.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_scope_expands_basedir_property() {
+        let dir = temp_dir("system-scope-basedir");
+        let repo = dir.join("repo");
+        write(&dir.join("app/lib/loc.jar"), "");
+        let root_pom = dir.join("app/pom.xml");
+        write(
+            &root_pom,
+            &format!(
+                "<project><groupId>demo</groupId><artifactId>basedir</artifactId><version>1</version>\
+                 <dependencies>{}</dependencies></project>",
+                dep(
+                    "loc",
+                    "<scope>system</scope><systemPath>${basedir}/lib/loc.jar</systemPath>"
+                ),
+            ),
+        );
+        let mut resolver = resolver(repo);
+        let eff = resolver.effective(&root_pom, 0).unwrap();
+        let libs: Vec<(String, PathBuf, Scope)> = resolver
+            .resolve_dependencies(&eff)
+            .into_iter()
+            .filter_map(|dep| match dep {
+                ResolvedDep::Library {
+                    name, jar, scope, ..
+                } => Some((name, jar, scope)),
+                ResolvedDep::Module { .. } | ResolvedDep::Missing { .. } => None,
+            })
+            .collect();
+        let app = dir.join("app");
+        assert_eq!(
+            libs,
+            vec![(
+                "g:loc:1".to_owned(),
+                app.join("lib/loc.jar"),
+                Scope::Compile
+            )]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
