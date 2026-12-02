@@ -143,6 +143,12 @@ class Main {
         r.run();
     }
 }
+
+class Fields {
+    int count;
+    long /*@dup_field*/count;
+    class Inner { int count; }
+}
 //? diag missing-implementation missing_impl
 //? diag missing-implementation missing_iface
 //? diag invalid-override final_override
@@ -163,4 +169,5 @@ class Main {
 //? diag duplicate-variable dup_param
 //? diag duplicate-variable dup_foreach
 //? diag duplicate-variable dup_lambda
+//? diag duplicate-variable dup_field
 //? diag exact

@@ -2029,6 +2029,10 @@ pub(crate) fn typeck_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
 fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let (db, sema, file) = (view.db, &view.sema, view.file);
     for node in view.nodes() {
+        if node.kind() == SyntaxKind::CLASS_BODY {
+            duplicate_fields(&node, out);
+            continue;
+        }
         if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
             class_type_checks(db, sema, file, &class_ty, out);
             continue;
@@ -2156,6 +2160,29 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     .map(|ann| ann.syntax().text_range());
                 override_checks(db, id, name.syntax().text_range(), override_range, out);
             }
+        }
+    }
+}
+
+/// 同一个类体里直接声明的两个同名字段（JLS 8.3）。嵌套类、继承来的和合成的字段不算。
+fn duplicate_fields(body: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    let mut seen = rustc_hash::FxHashSet::default();
+    let names = body
+        .children()
+        .filter_map(ast::FieldDecl::cast)
+        .flat_map(|field| field.declarators())
+        .filter_map(|declarator| declarator.name());
+    for name in names {
+        if !seen.insert(name.text()) {
+            out.push(error(
+                name.syntax().text_range(),
+                DiagnosticCode::DuplicateVariable,
+                base_db::tr!(
+                    "变量 `{}` 已经在这个类型里定义过",
+                    "Variable `{}` is already defined in this type",
+                    name.text()
+                ),
+            ));
         }
     }
 }

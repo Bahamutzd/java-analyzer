@@ -1900,6 +1900,32 @@ mod tests {
             .collect()
     }
 
+    /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
+    /// 枚举常量的类体各是一个作用域，和外层同名不算。
+    #[test]
+    fn duplicate_fields_in_one_class_body() {
+        let diags = check(
+            r#"
+class Main {
+    int x;
+    long x;
+    int a, b, a;
+    class Inner { int x; }
+    Object o = new Object() { int x; int y; int y; };
+    void f() { int x = 0; class Local { int x; } }
+}
+enum E { A { int x; }; int x; }
+interface I { int K = 1; int K = 2; }
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["x", "a", "y", "K"], "{diags:?}");
+    }
+
     /// 注释里的 `\u000A`（JLS 3.3 在分词前翻译）结束注释：后面的
     /// `int x = 1;` 是真代码，javac 能编译，不该报 Cannot resolve symbol。
     #[test]
