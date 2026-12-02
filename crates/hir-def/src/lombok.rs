@@ -408,13 +408,13 @@ impl LombokConfig {
     pub fn stops_bubbling(text: &str) -> bool {
         text.lines().any(|line| {
             line.split_once('=').is_some_and(|(key, value)| {
-                key.trim() == "config.stopBubbling"
+                config_key(key) == "config.stopbubbling"
                     && value.trim().trim_matches('"').eq_ignore_ascii_case("true")
             })
         })
     }
 
-    /// 按顺序叠加一个 `lombok.config` 文件的内容。
+    /// 按顺序叠加一个 `lombok.config` 文件的内容。和 Lombok 一样，键不分大小写，值和 `clear` 照原样。
     pub fn apply_file(&mut self, text: &str) {
         for line in text.lines() {
             let line = line.trim();
@@ -422,12 +422,12 @@ impl LombokConfig {
                 continue;
             }
             if let Some(key) = line.strip_prefix("clear ") {
-                match key.trim() {
+                match config_key(key).as_str() {
                     "lombok.accessors.chain" => self.chain = None,
                     "lombok.accessors.fluent" => self.fluent = None,
                     "lombok.accessors.prefix" => self.prefixes.clear(),
-                    "lombok.getter.noIsPrefix" => self.no_is_prefix = false,
-                    "lombok.log.fieldName" => self.log_field_name = None,
+                    "lombok.getter.noisprefix" => self.no_is_prefix = false,
+                    "lombok.log.fieldname" => self.log_field_name = None,
                     _ => {}
                 }
                 continue;
@@ -443,7 +443,7 @@ impl LombokConfig {
             };
             let value = value.trim_matches('"');
             let flag = value.eq_ignore_ascii_case("true");
-            match (key, op) {
+            match (config_key(key).as_str(), op) {
                 ("lombok.accessors.chain", '=') => self.chain = Some(flag),
                 ("lombok.accessors.fluent", '=') => self.fluent = Some(flag),
                 ("lombok.accessors.prefix", '+') => {
@@ -453,14 +453,28 @@ impl LombokConfig {
                 }
                 ("lombok.accessors.prefix", '-') => self.prefixes.retain(|p| p != value),
                 ("lombok.accessors.prefix", '=') => self.prefixes = vec![value.to_owned()],
-                ("lombok.getter.noIsPrefix", '=') => self.no_is_prefix = flag,
-                ("lombok.log.fieldName", '=') if !value.is_empty() => {
+                ("lombok.getter.noisprefix", '=') => self.no_is_prefix = flag,
+                ("lombok.log.fieldname", '=') if !value.is_empty() => {
                     self.log_field_name = Some(value.to_owned())
                 }
                 _ => {}
             }
         }
     }
+}
+
+/// 把配置键转成小写再比较，和 Lombok 查键用的 `String.CASE_INSENSITIVE_ORDER` 一致：键都是 ASCII，
+/// 按 Java 的单字符大小写映射能等于 ASCII 字母的非 ASCII 字符只有这四个。
+fn config_key(key: &str) -> String {
+    key.trim()
+        .chars()
+        .map(|c| match c {
+            'ı' | 'İ' => 'i',
+            'ſ' => 's',
+            '\u{212A}' => 'k',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
 }
 
 /// 降级时收集的、`ClassData` 里没有而 Lombok 需要的信息。
@@ -1650,6 +1664,37 @@ mod tests {
         assert_eq!(config.prefixes, vec!["m".to_owned()]);
         assert!(config.no_is_prefix);
         assert_eq!(config.log_field_name.as_deref(), Some("LOG"));
+    }
+
+    /// Lombok 按不分大小写的方式查配置键（`ConfigurationKey` 的 `CASE_INSENSITIVE_ORDER`）；
+    /// 值和 `clear` 关键字照原样。
+    #[test]
+    fn lombok_config_keys_ignore_case() {
+        let mut config = super::LombokConfig::default();
+        config.apply_file(
+            "LOMBOK.ACCESSORS.CHAIN = true\nLombok.Accessors.Fluent = true\n\
+             lombok.accessors.PREFIX += mY_\nlombok.getter.noisprefix = true\n\
+             lombok.log.FIELDNAME = Log\nCLEAR lombok.accessors.chain\n",
+        );
+        assert_eq!(config.chain, Some(true));
+        assert_eq!(config.fluent, Some(true));
+        assert_eq!(config.prefixes, vec!["mY_".to_owned()]);
+        assert!(config.no_is_prefix);
+        assert_eq!(config.log_field_name.as_deref(), Some("Log"));
+        config.apply_file("clear LOMBOK.ACCESSORS.PREFIX\n");
+        assert!(config.prefixes.is_empty());
+        assert!(super::LombokConfig::stops_bubbling(
+            "CONFIG.STOPBUBBLING = true\n"
+        ));
+        // Java 的单字符大小写映射：`ı`、`İ` 对 `i`，`ſ` 对 `s`，开尔文符号对 `k`
+        config.apply_file("lombok.accessors.chaın = false\nlombo\u{212A}.log.fieldName = LOG\n");
+        assert_eq!(config.chain, Some(false));
+        assert_eq!(config.log_field_name.as_deref(), Some("LOG"));
+        config.apply_file("lombok.accessors.prefİx += ſ\n");
+        assert_eq!(config.prefixes, vec!["ſ".to_owned()]);
+        assert!(super::LombokConfig::stops_bubbling(
+            "confıg.ſtopBubbling = true\n"
+        ));
     }
 
     use syntax::ast::CompilationUnit;
