@@ -982,6 +982,26 @@ impl<'a> InferCtx<'a> {
             self.check_conditional_assignable(range, cond, from, to);
             return;
         }
+        // `int x = null;`：`null` 不能赋给基本类型。条件表达式的分支（`c ? null : 1`）除外，
+        // 那里的规则和整个表达式的类型有关
+        if matches!(from, Ty::Null) && to.is_primitive() {
+            let in_conditional = inner
+                .syntax()
+                .ancestors()
+                .skip(1)
+                .find(|node| node.kind() != SyntaxKind::PAREN_EXPR)
+                .is_some_and(|node| node.kind() == SyntaxKind::CONDITIONAL_EXPR);
+            if !in_conditional {
+                self.diagnostic(
+                    inner.syntax().text_range(),
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: to.display(self.db),
+                        actual: from.display(self.db),
+                    },
+                );
+            }
+            return;
+        }
         // `int x = voidMethod();`
         if matches!(from, Ty::Void)
             && matches!(expr, ast::Expr::MethodCall(_))
@@ -1989,10 +2009,17 @@ impl<'a> InferCtx<'a> {
         for member in body.members() {
             match &member {
                 ast::Member::FieldDecl(field) => {
+                    // 和顶层类的字段一样（见 `BodyId::Field`）：按声明的类型推断并检查初始值
                     let base = field.ty().map_or(Ty::Unknown, |t| self.lower_ty(&t));
                     for declarator in field.declarators() {
                         if let Some(init) = declarator.initializer() {
-                            self.infer_expr(&init, Some(&base));
+                            let mut ty = base.clone();
+                            for _ in 0..declarator.extra_dims() {
+                                ty = Ty::array(ty);
+                            }
+                            self.declared_target = true;
+                            let actual = self.infer_expr(&init, Some(&ty));
+                            self.check_assignable(init.syntax().text_range(), &actual, &ty, &init);
                         }
                     }
                 }

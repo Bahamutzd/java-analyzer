@@ -1926,10 +1926,10 @@ interface I { int K = 1; int K = 2; }
         assert_eq!(duplicates, ["x", "a", "y", "K"], "{diags:?}");
     }
 
-    /// 基本类型（不是数组）的字段用 `null` 初始化，javac 报 `prob.found.req`；数组、包装类、
-    /// 同一个声明里带 `[]` 的变量照常接受。
+    /// `null` 赋给基本类型（不是数组），javac 报 `prob.found.req`：字段和局部变量的初始值、赋值、
+    /// `return` 都算；数组、包装类、同一个声明里带 `[]` 的变量照常接受，条件表达式的分支不报。
     #[test]
-    fn primitive_field_initialized_with_null() {
+    fn null_assigned_to_a_primitive() {
         let diags = check(
             r#"
 class Main {
@@ -1939,6 +1939,12 @@ class Main {
     Integer z = null;
     boolean t = true;
     Object o = new Object() { char k = null; };
+    int f(boolean c) {
+        double d = null;
+        x = null;
+        int e = c ? null : 1;
+        return null;
+    }
 }
 class Broken { void v = null; }
 "#,
@@ -1948,7 +1954,7 @@ class Broken { void v = null; }
             .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
             .map(|(_, text)| text.as_str())
             .collect();
-        assert_eq!(mismatches, ["null", "null", "null"], "{diags:?}");
+        assert_eq!(mismatches, ["null"; 6], "{diags:?}");
     }
 
     /// 注释里的 `\u000A`（JLS 3.3 在分词前翻译）结束注释：后面的
