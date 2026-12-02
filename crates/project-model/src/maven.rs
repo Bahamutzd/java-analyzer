@@ -278,10 +278,29 @@ pub(crate) fn pom_coordinates(path: &Path) -> Option<(String, String)> {
 /// 工程没有根 pom、模块平铺时（IDE 的 root-marker 停在打开的那个模块上），只导入一个根
 /// 不会做坐标链接，跨模块跳转全落到 jar 的物化文件上；这些兄弟目录补成根后链接才生效。
 /// parent 坐标不同的邻居不扫进来。
+///
+/// 只认工程自己的 parent：parent 的 groupId 和模块的相同或互为前缀（`com.corp` 和
+/// `com.corp.team`）。继承 `spring-boot-starter-parent` 这类第三方 parent 的工程，同一个目录下
+/// 往往还放着许多不相干的工程也继承它，不能都当成兄弟模块。
 pub(crate) fn sibling_reactor_roots(root: &Path) -> Vec<PathBuf> {
-    let Some(parent) = read_raw_pom(&root.join("pom.xml")).and_then(|pom| pom.parent) else {
+    let Some(pom) = read_raw_pom(&root.join("pom.xml")) else {
         return Vec::new();
     };
+    let Some(parent) = pom.parent else {
+        return Vec::new();
+    };
+    let related = |a: &str, b: &str| {
+        a == b
+            || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('.'))
+            || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('.'))
+    };
+    if !pom
+        .group
+        .as_deref()
+        .is_none_or(|group| related(group, &parent.group))
+    {
+        return Vec::new();
+    }
     let Some(dir) = root.parent() else {
         return Vec::new();
     };

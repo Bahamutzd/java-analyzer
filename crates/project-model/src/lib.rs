@@ -1447,6 +1447,26 @@ mod tests {
         assert_eq!(names, ["app", "lib", "util"]);
         assert_eq!(module_deps(graph, "app"), ["lib", "util"]);
         assert_eq!(module_deps(graph, "lib"), ["util"]);
+
+        // 第三方 parent（groupId 和模块不相干）：同目录下继承它的别的工程不是兄弟模块
+        let third_party = |artifact: &str| {
+            format!(
+                "<project><parent><groupId>org.springframework.boot</groupId>\
+                 <artifactId>spring-boot-starter-parent</artifactId><version>3</version></parent>\
+                 <groupId>com.example</groupId><artifactId>{artifact}</artifactId>\
+                 <version>1</version></project>"
+            )
+        };
+        write("apps/one/pom.xml", third_party("one"));
+        write("apps/two/pom.xml", third_party("two"));
+        let loaded = load_projects(&[dir.join("apps/one")], &options);
+        let names: Vec<&str> = loaded
+            .graph
+            .modules
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(names, ["one"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
