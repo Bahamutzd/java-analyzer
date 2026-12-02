@@ -580,6 +580,11 @@ fn evaluate_method_calls_operators_and_conditions() {
         client.evaluate(frame, "n > 3 ? \"big\" : \"small\""),
         "\"big\""
     );
+    assert_eq!(client.evaluate(frame, "(true ? 3 : 2.0) / 2"), "1.5");
+    assert_eq!(
+        client.evaluate(frame, "(n > 3 ? 1 : 2L) << 32"),
+        "4294967296"
+    );
     assert_eq!(client.evaluate(frame, "items[0].getName().length()"), "5");
     assert_eq!(
         client.evaluate(frame, "list.get(0) instanceof String"),

@@ -279,10 +279,22 @@ impl Session {
             E::BinaryExpr(binary) => self.eval_binary(cx, binary),
             E::ConditionalExpr(conditional) => {
                 let condition = self.eval(cx, &operand(conditional.condition())?)?;
-                if self.truthy(cx, &condition)? {
-                    self.eval(cx, &operand(conditional.then_expr())?)
+                let (then, other) = (
+                    operand(conditional.then_expr())?,
+                    operand(conditional.else_expr())?,
+                );
+                let chosen = if self.truthy(cx, &condition)? {
+                    &then
                 } else {
-                    self.eval(cx, &operand(conditional.else_expr())?)
+                    &other
+                };
+                let value = self.eval(cx, chosen)?;
+                match (eval::conditional_literal_promotion(&then, &other), value) {
+                    (Some(tag), Val::Jdwp(value, _)) => Ok(Val::Jdwp(
+                        eval::convert_primitive(value, tag).map_err(anyhow::Error::msg)?,
+                        None,
+                    )),
+                    (_, value) => Ok(value),
                 }
             }
             E::InstanceofExpr(instanceof) => self.eval_instanceof(cx, instanceof),

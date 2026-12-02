@@ -534,6 +534,24 @@ pub fn convert_primitive(value: Value, target: u8) -> Result<Value, String> {
     })
 }
 
+/// `c ? 3 : 2.0` 两个分支都是数值字面量（int、long、float、double）而且类型不同时，
+/// 条件表达式的类型是二元数值提升后的那个（JLS 15.25），返回它的签名字符。别的分支
+/// 不看：要知道没选中的分支的类型，得去目标 JVM 求值。
+pub fn conditional_literal_promotion(then: &ast::Expr, other: &ast::Expr) -> Option<u8> {
+    let tag = |expr: &ast::Expr| match expr {
+        ast::Expr::Literal(literal) => match literal.token()?.kind() {
+            SyntaxKind::INT_LITERAL => Some(b'I'),
+            SyntaxKind::LONG_LITERAL => Some(b'J'),
+            SyntaxKind::FLOAT_LITERAL => Some(b'F'),
+            SyntaxKind::DOUBLE_LITERAL => Some(b'D'),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (a, b) = (tag(then)?, tag(other)?);
+    (a != b).then(|| if widens_to(a, b) { b } else { a })
+}
+
 /// 实参的基本类型能否不经装箱拓宽成形参的基本类型。
 pub fn widens_to(from: u8, to: u8) -> bool {
     if from == to {
@@ -703,6 +721,25 @@ mod tests {
         assert!(parse("a +").is_err());
         assert!(parse("a) + (b").is_err());
         assert!(parse("a; b").is_err());
+    }
+
+    #[test]
+    fn conditional_literal_promotions() {
+        let promoted = |text: &str| match parse(text).unwrap() {
+            ast::Expr::ConditionalExpr(c) => {
+                conditional_literal_promotion(&c.then_expr().unwrap(), &c.else_expr().unwrap())
+                    .map(char::from)
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(promoted("c ? 3 : 2.0"), Some('D'));
+        assert_eq!(promoted("c ? 1 : 2L"), Some('J'));
+        assert_eq!(promoted("c ? 1L : 2f"), Some('F'));
+        assert_eq!(promoted("c ? 2f : 1"), Some('F'));
+        assert_eq!(promoted("c ? 1 : 2"), None);
+        assert_eq!(promoted("c ? 'a' : 2.0"), None);
+        assert_eq!(promoted("c ? x : 2.0"), None);
+        assert_eq!(promoted("c ? -1 : 2.0"), None);
     }
 
     fn lit(text: &str) -> Lit {
