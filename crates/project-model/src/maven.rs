@@ -1171,8 +1171,15 @@ impl Resolver {
 
     fn note_missing(&mut self, missing: MissingArtifact) {
         self.missing_hits += 1;
+        // 和解析时一样，`test-jar` 没写 classifier 就是 `tests`
+        let classifier = missing
+            .classifier
+            .as_deref()
+            .or((missing.kind == "test-jar").then_some("tests"))
+            .map(|c| format!(":{c}"))
+            .unwrap_or_default();
         let key = format!(
-            "{}:{}:{} ({})",
+            "{}:{}:{}{classifier} ({})",
             missing.group,
             missing.artifact,
             missing.version,
@@ -3811,6 +3818,36 @@ The following files have been resolved:\n\
         );
         assert!(libs.is_empty());
         assert_eq!(resolver.messages, ["本地仓库里没有 g:a:1 (jar)"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 缺的构件带 classifier 时，提示里写出 classifier：同一坐标的两个 classifier 不再是两条一样的提示。
+    #[test]
+    fn missing_note_names_the_classifier() {
+        let dir = temp_dir("missing-classifier");
+        let (libs, resolver) = resolve_root(
+            &dir,
+            dir.join("repo"),
+            "<dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId>\
+             <version>1</version><classifier>left</classifier></dependency>\
+             <dependency><groupId>g</groupId><artifactId>a</artifactId>\
+             <version>1</version><classifier>right</classifier></dependency>\
+             <dependency><groupId>g</groupId><artifactId>b</artifactId>\
+             <version>1</version></dependency>\
+             <dependency><groupId>g</groupId><artifactId>c</artifactId>\
+             <version>1</version><type>test-jar</type></dependency></dependencies>",
+        );
+        assert!(libs.is_empty());
+        assert_eq!(
+            resolver.messages,
+            [
+                "本地仓库里没有 g:a:1:left (jar)",
+                "本地仓库里没有 g:a:1:right (jar)",
+                "本地仓库里没有 g:b:1 (jar)",
+                // 和写 `<classifier>tests</classifier>` 的是同一个文件，提示也一样（多个根合并时按文字去重）
+                "本地仓库里没有 g:c:1:tests (jar)",
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
