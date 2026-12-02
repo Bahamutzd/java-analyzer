@@ -75,6 +75,30 @@ pub fn run(root: &Path, max_errors: usize, allow_incomplete: bool) -> anyhow::Re
             )),
         ));
     }
+    // 和 `java-analyzer analysis-stats` 一样读按目录生效的 `lombok.config`；编号接在 Java 文件后面
+    let module_roots: Vec<_> = graph.modules.iter().map(|m| m.root.clone()).collect();
+    let resources = vfs::load_dir_configs(&module_roots, &graph.all_source_roots())
+        .into_iter()
+        .enumerate()
+        .map(|(idx, file)| base_db::ResourceFile {
+            file_id: FileId((files.len() + idx) as u32),
+            name: file
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into())
+                .unwrap_or_default(),
+            dir: base_db::file_dir(&file.path.to_string_lossy()),
+            module: graph
+                .modules
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| file.path.starts_with(&m.root))
+                .max_by_key(|(_, m)| m.root.components().count())
+                .map(|(i, _)| base_db::ModuleId(i as u32)),
+            text: Arc::from(file.text),
+        })
+        .collect();
+    change.resources = Some(Arc::new(resources));
     let mut host = AnalysisHost::new();
     host.apply_change(change);
     let analysis = host.analysis();
@@ -130,4 +154,38 @@ pub fn run(root: &Path, max_errors: usize, allow_incomplete: bool) -> anyhow::Re
         println!("      ……还有 {} 条", errors.len() - 50);
     }
     Ok(errors.len() <= max_errors)
+}
+
+#[cfg(test)]
+mod tests {
+    /// 和 `java-analyzer analysis-stats` 一样读工程里的 `lombok.config`：`chain = true` 的 setter 返回自身。
+    #[test]
+    fn reads_lombok_config() {
+        let dir =
+            std::env::temp_dir().join(format!("ja-eval-lombok-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (path, text) in [
+            ("lombok.config", "lombok.accessors.chain = true\n"),
+            (
+                "src/main/java/lombok/Data.java",
+                "package lombok;\npublic @interface Data {}\n",
+            ),
+            (
+                "src/main/java/demo/Model.java",
+                "package demo;\n@lombok.Data\nclass Model { int x; }\n",
+            ),
+            (
+                "src/main/java/demo/Use.java",
+                "package demo;\nclass Use { void f(Model m) { m.setX(1).setX(2); } }\n",
+            ),
+        ] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        // 不要求 JDK（单元测试不依赖 JDK）：没有 JDK 时导入会多一条提示
+        let clean = super::run(&dir, 0, true).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(clean);
+    }
 }
