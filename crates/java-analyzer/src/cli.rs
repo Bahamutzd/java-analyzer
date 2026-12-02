@@ -1049,6 +1049,8 @@ fn visible_range(text: &str, cursor: TextSize) -> TextRange {
 
 /// 编辑后的延迟：在抽样文件里模拟各种编辑，每次编辑后单独测一个请求（之前的状态是原文本上
 /// 各请求都算过一遍），然后恢复原文本。另外统计编辑后重新执行的推断查询个数，衡量失效范围。
+/// 每个文件先像服务器那样"打开"一次（[`ide::Change::opened`]），打开后的第一个诊断请求单独
+/// 计时（那次重算由它承担）。
 ///
 /// 抽样文件数由 `JA_EDIT_FILES` 设置（默认 30，另加最大的 3 个文件）。设置 `JA_EDIT_QUERIES=1`
 /// 时按编辑种类列出编辑后重新执行的全部查询。
@@ -1104,6 +1106,7 @@ fn edit_latencies(
     }
     let mut samples: Vec<Samples> = EditKind::ALL.iter().map(|_| Samples::default()).collect();
     let mut sampled_files = 0;
+    let mut opened: Vec<Duration> = Vec::new();
 
     let set_text = |host: &mut AnalysisHost, idx: usize, text: Arc<str>| {
         let (file_id, change) = &files[idx];
@@ -1136,6 +1139,15 @@ fn edit_latencies(
             continue;
         }
         sampled_files += 1;
+        // 服务器在文件打开时就把它的耐久度降为低（ide::Change::opened），下面的编辑都发生在
+        // 这个状态上；打开后的第一个请求承担那次一次性的重算，单独计时
+        host.apply_change(Change {
+            opened: vec![file_id],
+            ..Change::default()
+        });
+        let start = Instant::now();
+        host.analysis().diagnostics(file_id, &config)?;
+        opened.push(start.elapsed());
         let dependent = find_dependent(files, file_id, &original_text);
 
         for (kind_idx, (kind, plan)) in EditKind::ALL.iter().zip(&plans).enumerate() {
@@ -1300,6 +1312,7 @@ fn edit_latencies(
             start.elapsed()
         )
     );
+    report_latency(base_db::trs!("打开后的诊断", "after open"), &mut opened);
     for (kind, out) in EditKind::ALL.iter().zip(&mut samples) {
         if out.diagnostics.is_empty() {
             continue;

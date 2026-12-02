@@ -117,6 +117,13 @@ type ResponseHandler = fn(&mut GlobalState, Response);
 
 type Resources = Arc<Vec<base_db::ResourceFile>>;
 
+/// [`GlobalState::take_file_changes`] 的结果：文件变更、上次调用之后打开的文件、资源文件的新全集。
+type FileChanges = (
+    Vec<(FileId, Option<FileChange>)>,
+    Vec<FileId>,
+    Option<Resources>,
+);
+
 const LOAD_TOKEN: &str = "java-analyzer/load";
 const INDEX_TOKEN: &str = "java-analyzer/index";
 
@@ -159,6 +166,8 @@ pub struct GlobalState {
     build_files: Vec<PathBuf>,
     /// 编辑器里打开着的文件及其版本号
     open_files: FxHashMap<FileId, i32>,
+    /// 刚在编辑器里打开、还没告诉分析层的 Java 文件（见 [`ide::Change::opened`]）
+    pending_opens: Vec<FileId>,
     loading: bool,
     reload_requested: bool,
     priming: bool,
@@ -196,6 +205,7 @@ impl GlobalState {
             source_encodings: vfs::SourceEncodings::default(),
             build_files: Vec::new(),
             open_files: FxHashMap::default(),
+            pending_opens: Vec::new(),
             loading: false,
             reload_requested: false,
             priming: false,
@@ -570,7 +580,14 @@ impl GlobalState {
                 let file_id = self
                     .vfs_mut()
                     .set_overlay(&path, Some(p.text_document.text));
-                self.open_files.insert(file_id, p.text_document.version);
+                let first_open = self
+                    .open_files
+                    .insert(file_id, p.text_document.version)
+                    .is_none();
+                // 内容和磁盘上一致时 VFS 不记变更；打开本身要告诉分析层（ide::Change::opened）
+                if first_open && path.extension().is_some_and(|ext| ext == "java") {
+                    self.pending_opens.push(file_id);
+                }
                 self.signatures
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -816,8 +833,9 @@ impl GlobalState {
         }
     }
 
-    /// 把 VFS 里累积的文件变更整理成数据库变更。Spring 配置文件有变化时，第二项是资源文件的新全集。
-    fn take_file_changes(&self) -> (Vec<(FileId, Option<FileChange>)>, Option<Resources>) {
+    /// 把 VFS 里累积的文件变更整理成数据库变更。依次是：文件变更、上次调用之后打开的文件
+    /// （[`ide::Change::opened`]）、Spring 配置文件有变化时资源文件的新全集。
+    fn take_file_changes(&mut self) -> FileChanges {
         let mut vfs = self.vfs_mut();
         let changes = vfs.take_changes();
         let (configs, changes): (Vec<_>, Vec<_>) = changes
@@ -845,8 +863,9 @@ impl GlobalState {
             })
             .collect();
         drop(vfs);
+        let opened = std::mem::take(&mut self.pending_opens);
         let resources = configs_changed.then(|| self.all_resources());
-        (files, resources)
+        (files, opened, resources)
     }
 
     /// VFS 里全部 Spring 配置文件和配置元数据。
@@ -883,12 +902,14 @@ impl GlobalState {
     }
 
     fn process_changes(&mut self) {
-        let (files, resources) = self.take_file_changes();
-        if files.is_empty() && resources.is_none() {
+        let (files, opened, resources) = self.take_file_changes();
+        if files.is_empty() && opened.is_empty() && resources.is_none() {
             return;
         }
+        // 只是打开了文件、内容没变时分析层什么也不写，仍然要为刚打开的文件推送诊断
         self.host.apply_change(Change {
             files,
+            opened,
             resources,
             ..Change::default()
         });
@@ -1135,9 +1156,10 @@ impl GlobalState {
                 .map(|(id, path)| (id, self.file_kind(path)))
                 .collect()
         };
-        let (files, _) = self.take_file_changes();
+        let (files, opened, _) = self.take_file_changes();
         let change = Change {
             files,
+            opened,
             kinds,
             project: Some(self.project.clone()),
             class_path: Some(Arc::new(class_path)),

@@ -5,12 +5,12 @@
 
 use std::sync::Arc;
 
-use base_db::{salsa::Setter, SourceFile};
+use base_db::{salsa::Setter, SourceFile, SourceRootKind};
 use ide_db::{record_executions, QueryExecutions, RootDatabase};
 use ide_diagnostics::{DiagnosticCode, DiagnosticsConfig};
-use test_fixture::{fixture, Fixture};
+use test_fixture::{fixture, split_fixture, Fixture, MINICORE};
 
-use crate::highlight;
+use crate::{highlight, AnalysisHost, Change, FileChange, FileId, FileKind};
 
 const MAIN: &str = r#"
 //- /p/Main.java
@@ -588,4 +588,96 @@ class Chi$0ld extends Base {}
     worker.join().unwrap();
 
     assert_eq!(on_worker, ["Base"]);
+}
+
+/// 大工程（文件数超过 [`crate::MEDIUM_DURABILITY_FILES`]）里源码导入时是中等耐久度，文件第一次被
+/// 编辑时才降为低耐久度，由它派生的缓存那时全部重算一遍（见 [`AnalysisHost::apply_change`]）。
+/// 宿主用 [`Change::opened`] 报告刚打开的文件，耐久度在打开时就降下来：那次重算由打开后的
+/// 第一个请求承担，用户的第一次按键和之后的按键一样快。
+#[test]
+fn opening_a_file_takes_the_first_edit_cost() {
+    let mut text = String::from(MAIN);
+    for i in 0..crate::MEDIUM_DURABILITY_FILES {
+        text.push_str(&format!("//- /p/filler/F{i}.java\nclass F{i} {{}}\n"));
+    }
+    let kind = FileKind::Workspace {
+        module: None,
+        root: SourceRootKind::Main,
+    };
+    let files: Vec<(FileId, Option<FileChange>)> = split_fixture(&text)
+        .into_iter()
+        .chain(split_fixture(MINICORE))
+        .enumerate()
+        .map(|(i, (path, content))| {
+            (
+                FileId(i as u32),
+                Some(FileChange::at_path(
+                    &path,
+                    Arc::from(content.as_str()),
+                    kind,
+                )),
+            )
+        })
+        .collect();
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files,
+        ..Change::default()
+    });
+    let (main, other) = (FileId(0), FileId(1));
+    let config = DiagnosticsConfig::default();
+    for file in [main, other] {
+        host.analysis().diagnostics(file, &config).unwrap();
+    }
+
+    // 打开：文本不变。耐久度下降引起的重算在这里做掉（全部方法体重新推断，类索引重建）
+    host.apply_change(Change {
+        opened: vec![main],
+        ..Change::default()
+    });
+    let (_, executed, _) = host
+        .analysis()
+        .record_query_events(|a| a.diagnostics(main, &config));
+    assert!(executed.count("infer_tracked") > 1, "{executed:?}");
+    assert!(
+        executed.count("source_class_index_tracked") > 0,
+        "{executed:?}"
+    );
+
+    // 第一次按键：和在编辑过的文件上一样，只重新推断被编辑的那个体，类索引不重建
+    let edited: Arc<str> = Arc::from(
+        host.analysis()
+            .file_text(main)
+            .unwrap()
+            .unwrap()
+            .replace("int x = a + 1;", "int y = 0; int x = a + 1;")
+            .as_str(),
+    );
+    host.apply_change(Change {
+        files: vec![(
+            main,
+            Some(FileChange::at_path("/p/Main.java", edited, kind)),
+        )],
+        ..Change::default()
+    });
+    let (_, executed, _) = host
+        .analysis()
+        .record_query_events(|a| a.diagnostics(main, &config));
+    assert_eq!(executed.count("infer_tracked"), 1, "{executed:?}");
+    assert_eq!(
+        executed.count("source_class_index_tracked"),
+        0,
+        "{executed:?}"
+    );
+
+    // 已经是低耐久度的文件再报告"打开"什么也不做：没有新版本，请求既不执行也不核对任何缓存
+    host.apply_change(Change {
+        opened: vec![main],
+        ..Change::default()
+    });
+    let (_, executed, validated) = host
+        .analysis()
+        .record_query_events(|a| a.diagnostics(main, &config));
+    assert_eq!(executed.0.values().sum::<usize>(), 0, "{executed:?}");
+    assert_eq!(validated.0.values().sum::<usize>(), 0, "{validated:?}");
 }

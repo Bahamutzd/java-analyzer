@@ -132,6 +132,10 @@ pub struct Change {
     pub class_path: Option<Arc<ClassPath>>,
     /// 资源文件的全集（`None` 表示不变）
     pub resources: Option<Arc<Vec<base_db::ResourceFile>>>,
+    /// 刚在编辑器里打开的文件。文本没有变也按"接下来要在这里编辑"处理：大工程里导入时用的
+    /// 中等耐久度现在就降为低（见 [`AnalysisHost::apply_change`]），降耐久度引起的那次重算
+    /// 由打开之后的第一批请求承担，而不是用户的第一次按键。已经是低耐久度的文件不受影响。
+    pub opened: Vec<FileId>,
 }
 
 impl Change {
@@ -141,12 +145,15 @@ impl Change {
             && self.project.is_none()
             && self.class_path.is_none()
             && self.resources.is_none()
+            && self.opened.is_empty()
     }
 }
 
 #[derive(Debug)]
 pub struct AnalysisHost {
     db: RootDatabase,
+    /// 文本已经是低耐久度的文件（见 [`AnalysisHost::apply_change`]）。
+    low_durability_files: rustc_hash::FxHashSet<FileId>,
 }
 
 impl Default for AnalysisHost {
@@ -159,6 +166,7 @@ impl AnalysisHost {
     pub fn new() -> AnalysisHost {
         AnalysisHost {
             db: RootDatabase::new(),
+            low_durability_files: Default::default(),
         }
     }
 
@@ -180,10 +188,14 @@ impl AnalysisHost {
     /// 耐久度输入的缓存（其它文件的签名、类路径上的类）不必逐个往下核对就能复用：每次按键后
     /// 第一次查询不再要遍历全部文件的依赖。
     ///
-    /// 代价是文件第一次被编辑时耐久度下降，由它派生的缓存即使结果没变也不能沿用（salsa 只在
-    /// 新结果的耐久度不低于旧结果时才判定"没变"）：这个文件、以及经由工作区索引依赖它的其它
-    /// 已打开文件，全部方法体都要重新推断一遍。工作区不大时逐个核对很便宜（每个文件约三个
-    /// 缓存），源码一开始就用低耐久度，第一次按键也不会卡。
+    /// 代价是文件的耐久度下降时（第一次被编辑，或者被打开，见 [`Change::opened`]），由它派生的
+    /// 缓存即使结果没变也不能沿用（salsa 只在新结果的耐久度不低于旧结果时才判定"没变"）：
+    /// 这个文件、以及经由工作区索引依赖它的其它已打开文件，全部方法体都要重新推断一遍。
+    /// 工作区不大时逐个核对很便宜（每个文件约三个缓存），源码一开始就用低耐久度，第一次按键
+    /// 也不会卡。
+    ///
+    /// 宿主报告刚打开的文件时，这次重算由打开之后的第一批请求（诊断等）承担，用户第一次按键
+    /// 时和之后的按键一样快。
     pub fn apply_change(&mut self, change: Change) {
         let ws = workspace(&self.db);
         let mut files: FileSet = (**ws.files(&self.db)).clone();
@@ -210,7 +222,10 @@ impl AnalysisHost {
 
         for (file_id, file_change) in change.files {
             match file_change {
-                None => files_changed |= files.remove(file_id).is_some(),
+                None => {
+                    files_changed |= files.remove(file_id).is_some();
+                    self.low_durability_files.remove(&file_id);
+                }
                 Some(FileChange {
                     text,
                     kind,
@@ -225,6 +240,7 @@ impl AnalysisHost {
                                 .set_text(&mut self.db)
                                 .with_durability(salsa::Durability::LOW)
                                 .to(text);
+                            self.low_durability_files.insert(file_id);
                         }
                         if *entry.source.name(&self.db) != name {
                             entry
@@ -260,10 +276,34 @@ impl AnalysisHost {
                             .durability(durability)
                             .new(&self.db);
                         files.insert(file_id, FileEntry { source, kind });
+                        if durability == salsa::Durability::LOW {
+                            self.low_durability_files.insert(file_id);
+                        }
                         files_changed = true;
                     }
                 },
             }
+        }
+        // 刚打开的文件：文本没变也把耐久度降下来（见函数文档）。已经是低耐久度的文件不再写入：
+        // salsa 的每次写入都是一个新版本，会打断其它线程上正在进行的查询。
+        for file_id in change.opened {
+            if self.low_durability_files.contains(&file_id) {
+                continue;
+            }
+            let Some(entry) = files.get(file_id) else {
+                continue;
+            };
+            // 依赖库附带的源码一般只是查看，等到真的编辑时再降
+            if !matches!(entry.kind, FileKind::Workspace { .. }) {
+                continue;
+            }
+            let text = entry.source.text(&self.db).clone();
+            entry
+                .source
+                .set_text(&mut self.db)
+                .with_durability(salsa::Durability::LOW)
+                .to(text);
+            self.low_durability_files.insert(file_id);
         }
         for (file_id, kind) in change.kinds {
             if let Some(entry) = files.get(file_id) {

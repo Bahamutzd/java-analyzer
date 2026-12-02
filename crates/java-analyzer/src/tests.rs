@@ -1585,3 +1585,37 @@ fn class_files_map_to_source_files() {
     }
     client.shutdown();
 }
+
+#[test]
+fn opening_an_unmodified_file_publishes_its_diagnostics() {
+    // 磁盘上的 Main.java 本身有一处错误
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN_WITH_ERROR),
+    ]);
+    // 让服务器在导入完成时发 `workspace/semanticTokens/refresh`：用它确定工程已经导入
+    // （`wait_until_loaded` 要请求的 Main.java 还没打开，导入完成前不在 VFS 里）
+    let mut client = Client::start(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+    );
+    let greeter_url = project.url("src/app/Greeter.java");
+    client.open(&greeter_url, GREETER);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+    wait_until_loaded(&mut client, &project);
+
+    // 工程导入完之后再打开一个文件：内容和磁盘上一致，没有文件变更，服务器仍要给出它的诊断
+    let url = project.url("src/app/Main.java");
+    client.open(&url, MAIN_WITH_ERROR);
+    let pushed = client.wait_notification("textDocument/publishDiagnostics", |params| {
+        params["uri"] == json!(url)
+    });
+    assert!(
+        pushed["diagnostics"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty()),
+        "{pushed}"
+    );
+    client.shutdown();
+}
