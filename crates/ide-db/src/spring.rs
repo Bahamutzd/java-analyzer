@@ -168,8 +168,8 @@ pub fn yaml_keys(text: &str) -> Vec<(String, TextRange)> {
 
 /// `parents`：外层键（值为空、下面是嵌套映射）也报告，值为空串。
 fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, String, TextRange)) {
-    // (缩进, 键)
-    let mut stack: Vec<(usize, String)> = Vec::new();
+    // (缩进, 键, 是否是列表项)
+    let mut stack: Vec<(usize, String, bool)> = Vec::new();
     // 每个父键下已经出现的列表项个数
     let mut list_counts: Vec<(String, usize)> = Vec::new();
     let mut block_indent: Option<usize> = None;
@@ -194,10 +194,13 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             list_counts.clear();
             continue;
         }
-        while stack.last().is_some_and(|(i, _)| *i >= indent) {
+        let is_list_item = content.starts_with("- ") || content == "-";
+        while stack.last().is_some_and(|(i, _, is_item)| {
+            *i > indent || (*i == indent && (!is_list_item || *is_item))
+        }) {
             stack.pop();
         }
-        let parent = stack.last().map(|(_, k)| k.clone()).unwrap_or_default();
+        let parent = stack.last().map(|(_, k, _)| k.clone()).unwrap_or_default();
 
         let (mut key_start, mut entry) = (line_start + indent, content);
         let mut prefix = parent.clone();
@@ -226,14 +229,14 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             match split_yaml_entry(entry) {
                 Some(_) => {
                     // `- name: x`：后面同缩进的行属于这一项
-                    stack.push((indent, prefix.clone()));
+                    stack.push((indent, prefix.clone(), true));
                 }
                 None => {
                     if !entry.is_empty() {
                         let value = yaml_scalar(entry);
                         push(prefix, value, range(key_start, key_start + entry.len()));
                     } else {
-                        stack.push((indent, prefix));
+                        stack.push((indent, prefix, true));
                     }
                     continue;
                 }
@@ -254,7 +257,7 @@ fn parse_yaml_impl(text: &str, parents: bool, push: &mut impl FnMut(String, Stri
             if parents {
                 push(full.clone(), String::new(), key_range);
             }
-            stack.push((item_indent, full));
+            stack.push((item_indent, full, false));
         } else if value.starts_with('|') || value.starts_with('>') {
             block_indent = Some(item_indent);
             push(full, String::new(), key_range);
@@ -824,6 +827,27 @@ mod tests {
         );
         assert_eq!(got[0].2, "port");
         assert_eq!(got[5].2, "name");
+    }
+
+    #[test]
+    fn yaml_sequence_at_key_indent() {
+        let text = "app:\n  servers:\n  - alpha\n  - beta\n  users:\n  - name: tom\n    role: admin\n  - name: bob\n  other: 1\n";
+        let got = collect(text, true);
+        let keys: Vec<(&str, &str)> = got
+            .iter()
+            .map(|(k, v, _)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("app.servers[0]", "alpha"),
+                ("app.servers[1]", "beta"),
+                ("app.users[0].name", "tom"),
+                ("app.users[0].role", "admin"),
+                ("app.users[1].name", "bob"),
+                ("app.other", "1"),
+            ]
+        );
     }
 
     #[test]
