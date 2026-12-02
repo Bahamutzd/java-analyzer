@@ -710,6 +710,16 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
             }
         }
     }
+    // 单根打开一个 Maven 模块时，把同一父目录下共享同一 parent 坐标的兄弟模块也补成根：
+    // 工程没有根 pom（模块平铺）时兄弟模块全成了依赖库，单根又不会触发坐标链接，
+    // 跨模块跳转就落不到源码上。多根打开时各自已经链接，不需要再扫。
+    if expanded.len() == 1 {
+        for sibling in maven::sibling_reactor_roots(&expanded[0]) {
+            if !expanded.contains(&sibling) {
+                expanded.push(sibling);
+            }
+        }
+    }
     let roots = &expanded;
     // Maven 的设置和 JDK 一样整个工作区共用：取第一个在 `java-analyzer.toml` 里写了 `[maven]` 的根
     maven_settings::set_project_setup(
@@ -1379,6 +1389,64 @@ mod tests {
         assert_eq!(module_deps(graph, "app"), ["lib", "util"]);
         assert_eq!(module_deps(graph, "lib"), ["util"]);
         assert!(module_deps(graph, "unrelated").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_module_root_discovers_siblings_sharing_its_parent() {
+        let dir = std::env::temp_dir().join(format!("ja-sibling-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: String| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let group = "ja.test.siblings";
+        // 平铺的模块：没有根 pom，模块目录互相平行，共享同一个 parent 坐标。
+        // IDE 的 root-marker 停在打开的模块上，单根时兄弟模块全成了依赖库。
+        let pom = |artifact: &str, body: &str| {
+            format!(
+                "<project><parent><groupId>{group}</groupId><artifactId>parent</artifactId>\
+                 <version>1</version></parent><groupId>{group}</groupId>\
+                 <artifactId>{artifact}</artifactId><version>1</version>{body}</project>"
+            )
+        };
+        let dep = |artifact: &str| {
+            format!(
+                "<dependencies><dependency><groupId>{group}</groupId>\
+                 <artifactId>{artifact}</artifactId><version>1</version>\
+                 </dependency></dependencies>"
+            )
+        };
+        write("modules/module-a/pom.xml", pom("app", &dep("lib")));
+        write("modules/module-b/pom.xml", pom("lib", &dep("util")));
+        write("modules/module-c/pom.xml", pom("util", ""));
+        // parent 坐标不同、或没有 parent 的邻居：不拉进来
+        write(
+            "modules/module-x/pom.xml",
+            "<project><parent><groupId>other</groupId><artifactId>parent</artifactId>\
+             <version>1</version></parent><groupId>other</groupId>\
+             <artifactId>unrelated</artifactId><version>1</version></project>"
+                .to_owned(),
+        );
+        write(
+            "modules/module-y/pom.xml",
+            format!(
+                "<project><groupId>{group}</groupId><artifactId>solo</artifactId><version>1</version></project>"
+            ),
+        );
+        let options = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+        };
+        let loaded = load_projects(&[dir.join("modules/module-a")], &options);
+        let graph = &loaded.graph;
+        let mut names: Vec<String> = graph.modules.iter().map(|m| m.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["app", "lib", "util"]);
+        assert_eq!(module_deps(graph, "app"), ["lib", "util"]);
+        assert_eq!(module_deps(graph, "lib"), ["util"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

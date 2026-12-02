@@ -274,6 +274,41 @@ pub(crate) fn pom_coordinates(path: &Path) -> Option<(String, String)> {
     Some((group, pom.artifact))
 }
 
+/// 同一父目录下共享同一 parent 坐标（groupId:artifactId:version）的兄弟模块目录。
+/// 工程没有根 pom、模块平铺时（IDE 的 root-marker 停在打开的那个模块上），只导入一个根
+/// 不会做坐标链接，跨模块跳转全落到 jar 的物化文件上；这些兄弟目录补成根后链接才生效。
+/// parent 坐标不同的邻居不扫进来。
+pub(crate) fn sibling_reactor_roots(root: &Path) -> Vec<PathBuf> {
+    let Some(parent) = read_raw_pom(&root.join("pom.xml")).and_then(|pom| pom.parent) else {
+        return Vec::new();
+    };
+    let Some(dir) = root.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .filter(|path| path != root)
+        .collect();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            read_raw_pom(&candidate.join("pom.xml")).is_some_and(|pom| {
+                pom.parent.is_some_and(|p| {
+                    p.group == parent.group
+                        && p.artifact == parent.artifact
+                        && p.version == parent.version
+                })
+            })
+        })
+        .collect()
+}
+
 fn read_raw_pom(path: &Path) -> Option<RawPom> {
     let content = std::fs::read_to_string(path).ok()?;
     let root = xml::parse(&content)?;
