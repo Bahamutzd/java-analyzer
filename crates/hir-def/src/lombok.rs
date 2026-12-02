@@ -272,10 +272,13 @@ fn is_boolean(ty: &TypeRef) -> bool {
     matches!(ty, TypeRef::Primitive(PrimitiveType::Boolean))
 }
 
-/// `isActive` 这种已经带 `is` 前缀的 boolean 字段，去掉前缀后的属性名。
+/// `isActive` 这种已经带 `is` 前缀的 boolean 字段，去掉前缀后的属性名。Lombok 的条件是 `is`
+/// 后面不是小写字母，所以 `is1`、`is_x`、`is$x` 也算；其余非 ASCII 字符的大小写分类和 Java 的
+/// `Character.isLowerCase` 不完全一致，名字里也可能还是没转译的 `\uXXXX`，只认大写。
 fn boolean_property(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("is")?;
-    rest.starts_with(|c: char| c.is_uppercase()).then_some(rest)
+    rest.starts_with(|c: char| c.is_uppercase() || c.is_ascii_digit() || c == '_' || c == '$')
+        .then_some(rest)
 }
 
 pub(crate) fn getter_name(field: &FieldData) -> Name {
@@ -1765,6 +1768,22 @@ mod tests {
                 "setAdmin/1",
                 "setName/1",
                 "toString/0",
+            ]
+        );
+    }
+
+    #[test]
+    fn is_prefix_followed_by_a_non_lowercase_character() {
+        // 名字取自 Lombok 1.18.48 编译后的 javap。
+        let methods = methods_of(
+            "@lombok.Getter @lombok.Setter class M { boolean is1; boolean is_x; boolean is$y; boolean isx; boolean is; Boolean is2; }",
+            "M",
+        );
+        assert_eq!(
+            methods,
+            [
+                "<init>/0", "getIs2/0", "is$y/0", "is1/0", "isIs/0", "isIsx/0", "is_x/0",
+                "set$y/1", "set1/1", "setIs/1", "setIs2/1", "setIsx/1", "set_x/1",
             ]
         );
     }
