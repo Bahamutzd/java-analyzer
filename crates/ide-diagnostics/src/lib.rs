@@ -1926,6 +1926,31 @@ interface I { int K = 1; int K = 2; }
         assert_eq!(duplicates, ["x", "a", "y", "K"], "{diags:?}");
     }
 
+    /// 基本类型（不是数组）的字段用 `null` 初始化，javac 报 `prob.found.req`；数组、包装类、
+    /// 同一个声明里带 `[]` 的变量照常接受。
+    #[test]
+    fn primitive_field_initialized_with_null() {
+        let diags = check(
+            r#"
+class Main {
+    int x = null;
+    long a = 1, b = (null), c[] = null;
+    int[] y = null;
+    Integer z = null;
+    boolean t = true;
+    Object o = new Object() { char k = null; };
+}
+class Broken { void v = null; }
+"#,
+        );
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(mismatches, ["null", "null", "null"], "{diags:?}");
+    }
+
     /// 注释里的 `\u000A`（JLS 3.3 在分词前翻译）结束注释：后面的
     /// `int x = 1;` 是真代码，javac 能编译，不该报 Cannot resolve symbol。
     #[test]
