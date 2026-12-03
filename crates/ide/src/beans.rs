@@ -13,7 +13,7 @@
 //! `@Primary` 和字段 / 形参名收窄；`List<Foo>`、`Set<Foo>`、`Map<String, Foo>`、`Foo[]` 收到全部
 //! 候选。只看工作区里的定义：依赖库里自动配置的 Bean 看不到，所以这里不产生诊断。
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use base_db::{workspace, Db, FileId, FileKind, ModuleId, SourceFile, SourceRootKind};
 use hir::{class_data, ClassId, Definition, Semantics, Ty};
@@ -25,7 +25,7 @@ use syntax::{
 
 use crate::{
     endpoints::{annotations, attribute_strings},
-    navigation::{to_nav, NavigationTarget},
+    navigation::{to_nav, NavFile, NavigationTarget},
 };
 
 /// 让类成为 Bean 的注解（简单名）。工作区里被它们标注的注解也算（见 [`stereotypes`]）。
@@ -784,6 +784,144 @@ pub(crate) fn injection_points_of(db: &dyn Db, def: &Definition) -> Vec<(FileId,
         .collect()
 }
 
+/// 编辑器行侧图标的方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BeanMarkerDirection {
+    /// 注入点 → 它收到的 Bean
+    ToBean,
+    /// Bean 定义 → 收到它的注入点
+    ToInjectionPoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeanMarkerTarget {
+    pub file_id: FileId,
+    /// Bean 的类名 / 方法名，或注入点的字段名 / 形参名
+    pub range: TextRange,
+    pub label: String,
+    /// 单值注入点按 Spring 规则唯一确定了 Bean（集合注入的每个成员也算）；否则只是候选
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeanMarker {
+    /// 本文件里的名字范围
+    pub range: TextRange,
+    pub name: SmolStr,
+    pub direction: BeanMarkerDirection,
+    pub targets: Vec<BeanMarkerTarget>,
+}
+
+/// 注入点的候选 Bean，以及这些边是否确定（与 [`candidates`] 同一套规则）。
+fn matched<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> (Vec<&'a Bean>, bool) {
+    let found = candidates(db, point, beans);
+    let multiple = target_of(db, &point.ty).is_some_and(|(_, multiple)| multiple);
+    let resolved = multiple || found.len() == 1;
+    (found, resolved)
+}
+
+/// 一个文件里的全部注入关系，两个方向一次给出（编辑器画行侧图标用）。
+pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
+    let file_id = file.file_id(db);
+    let points = file_injection_points(db, file);
+    let own_beans = file_beans(db, file);
+    if points.is_empty() && own_beans.is_empty() {
+        return Vec::new();
+    }
+    let (module, test) = location(db, file_id);
+    let beans = workspace_beans(db);
+    let mut res = Vec::new();
+    for point in points.iter() {
+        let point = InjectionPoint {
+            module,
+            test,
+            ..point.clone()
+        };
+        let (found, resolved) = matched(db, &point, &beans);
+        // 落点和 `injected_beans`（跳转到实现）一样取自定义本身
+        let targets: Vec<BeanMarkerTarget> = found
+            .into_iter()
+            .filter_map(|bean| {
+                let nav = to_nav(db, &bean.def)?;
+                let NavFile::Source(file_id) = nav.file else {
+                    return None;
+                };
+                Some(BeanMarkerTarget {
+                    file_id,
+                    range: nav.focus_range,
+                    label: format!("{} · {}", bean.names[0], label(db, bean)),
+                    resolved,
+                })
+            })
+            .collect();
+        if !targets.is_empty() {
+            res.push(BeanMarker {
+                range: point.name_range,
+                name: point.name.clone(),
+                direction: BeanMarkerDirection::ToBean,
+                targets,
+            });
+        }
+    }
+    // 和 `bean_of` 一样只认定义所在位置上的那个（同一文件里重复声明的类不算）
+    let own_beans: Vec<&Bean> = own_beans
+        .iter()
+        .filter(|bean| {
+            bean.def
+                .source(db)
+                .is_some_and(|source| source.focus_range == bean.focus_range)
+        })
+        .collect();
+    if !own_beans.is_empty() {
+        // 和 `injection_points_of` 同样的条件，但每个注入点只配对一次
+        let index: HashMap<&Definition, usize> = own_beans
+            .iter()
+            .enumerate()
+            .map(|(i, bean)| (&bean.def, i))
+            .collect();
+        let mut reverse: Vec<Vec<BeanMarkerTarget>> = vec![Vec::new(); own_beans.len()];
+        for point in workspace_injection_points(db).iter() {
+            db.unwind_if_revision_cancelled();
+            if point.derived {
+                continue;
+            }
+            let Some((target, _)) = target_of(db, &point.ty) else {
+                continue;
+            };
+            if !own_beans
+                .iter()
+                .any(|bean| hir::is_subtype(db, &bean.ty, &target))
+            {
+                continue;
+            }
+            let (found, resolved) = matched(db, point, &beans);
+            for candidate in found {
+                if let Some(&i) = index.get(&candidate.def) {
+                    let owner = class_data(db, point.owner).map(|d| d.name.to_string());
+                    reverse[i].push(BeanMarkerTarget {
+                        file_id: point.file_id,
+                        range: point.name_range,
+                        label: format!("{}.{}", owner.unwrap_or_default(), point.name),
+                        resolved,
+                    });
+                }
+            }
+        }
+        for (bean, targets) in own_beans.iter().zip(reverse) {
+            if !targets.is_empty() {
+                res.push(BeanMarker {
+                    range: bean.focus_range,
+                    name: bean.names[0].clone(),
+                    direction: BeanMarkerDirection::ToInjectionPoint,
+                    targets,
+                });
+            }
+        }
+    }
+    res.sort_by_key(|marker| (marker.range.start(), marker.range.end(), marker.direction));
+    res
+}
+
 /// `OwnerService`、`AppConfig.restTemplate()`
 fn label(db: &dyn Db, bean: &Bean) -> String {
     let class_name = |class: ClassId| class_data(db, class).map(|d| d.name.to_string());
@@ -825,6 +963,50 @@ pub(crate) fn hover_lines(db: &dyn Db, def: &Definition) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::decapitalize;
+
+    /// 编辑中途同一文件里出现两个同名类：标记和跳转到实现、查找引用落在同一个声明上。
+    #[test]
+    fn markers_agree_with_navigation_on_duplicate_classes() {
+        use crate::{navigation, references, FilePosition};
+        let fx = test_fixture::fixture(
+            r#"
+@interface Component {}
+@interface Autowired {}
+class Service {}
+@Component class Service {}
+class Consumer { @Autowired Service serv$0ice; }
+"#,
+        );
+        let (_, file_id, offset) = fx.position();
+        let file = base_db::source_file(&fx.db, file_id).unwrap();
+        let markers = super::bean_markers(&fx.db, file);
+        let implementation =
+            navigation::goto_implementation(&fx.db, FilePosition { file_id, offset }).unwrap();
+        let to_bean: Vec<_> = markers
+            .iter()
+            .filter(|m| m.direction == super::BeanMarkerDirection::ToBean)
+            .flat_map(|m| m.targets.iter().map(|t| t.range))
+            .collect();
+        let expected: Vec<_> = implementation.info.iter().map(|n| n.focus_range).collect();
+        assert_eq!(to_bean, expected);
+        for marker in markers
+            .iter()
+            .filter(|m| m.direction == super::BeanMarkerDirection::ToInjectionPoint)
+        {
+            let position = FilePosition {
+                file_id,
+                offset: marker.range.start(),
+            };
+            let refs: Vec<_> = references::find_all_refs(&fx.db, position, false)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.range)
+                .collect();
+            for target in &marker.targets {
+                assert!(refs.contains(&target.range), "{marker:?} {refs:?}");
+            }
+        }
+    }
 
     #[test]
     fn default_bean_names() {

@@ -163,6 +163,8 @@ pub struct Config {
     pub diagnostic_refresh: bool,
     /// 客户端支持 `workspace/semanticTokens/refresh`
     pub semantic_tokens_refresh: bool,
+    /// 客户端在 `experimental` 里声明了 `java-analyzer/springBeanMarkersChanged`
+    pub spring_bean_markers_changed: bool,
     /// `initialize` 里客户端报的名字
     pub client_name: Option<String>,
     /// 客户端支持 `workspace/applyEdit`
@@ -247,6 +249,10 @@ impl Config {
                 .and_then(|w| w.semantic_tokens.as_ref())
                 .and_then(|s| s.refresh_support)
                 .unwrap_or(false),
+            spring_bean_markers_changed: raw_caps["experimental"]
+                ["java-analyzer/springBeanMarkersChanged"]
+                .as_bool()
+                == Some(true),
             client_name: None,
             code_action_resolve: text_document
                 .and_then(|td| td.code_action.as_ref())

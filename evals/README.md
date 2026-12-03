@@ -55,6 +55,7 @@ public class Account {
 | `typedef m -> ...` | 跳转到类型定义 |
 | `impl m -> a b` | 跳转到实现，恰好是这些位置 |
 | `refs m = a b` | 查找引用（不含声明），恰好是这些位置 |
+| `beans m toBean = a b?` / `beans m toInjectionPoint = a` | `m` 所在文件的 Spring 注入标记里，`m` 处这个方向的目标恰好是这些位置，`?` 结尾的是候选（`=` 后为空表示没有这个标记） |
 | `hover m ~ "文本"` | 悬停内容包含这段文本（`var` 的推断类型也用它检查） |
 | `complete m has a b` / `lacks a b` / `first a` | 补全候选里有 / 没有这些标签，或排在第一位的是它 |
 | `complete m order a b c` | 这些候选都在，并且按这个先后顺序出现（中间可以隔着别的） |

@@ -112,7 +112,11 @@ impl Client {
         assert_eq!(result["serverInfo"]["name"], "java-analyzer");
         assert!(result["capabilities"]["completionProvider"].is_object());
         assert_eq!(result["capabilities"]["typeHierarchyProvider"], true);
-        for method in ["java-analyzer/classFile", "java-analyzer/projectClasspath"] {
+        for method in [
+            "java-analyzer/classFile",
+            "java-analyzer/projectClasspath",
+            "java-analyzer/springBeanMarkers",
+        ] {
             assert_eq!(result["capabilities"]["experimental"][method], true);
         }
         client.notify_raw("initialized", json!({}));
@@ -1898,5 +1902,204 @@ classpath = [\"../lib/external-1.jar\"]
     assert_eq!(def_uri(&mut client, &url_a, use_a, "id()"), prov_stub);
     assert_eq!(def_uri(&mut client, &url_b, use_b, "id()"), ext_stub);
 
+    client.shutdown();
+}
+
+const SPRING_FILES: &[(&str, &str)] = &[
+    (
+        "src/org/springframework/stereotype/Component.java",
+        "package org.springframework.stereotype;\npublic @interface Component { String value() default \"\"; }\n",
+    ),
+    (
+        "src/org/springframework/beans/factory/annotation/Qualifier.java",
+        "package org.springframework.beans.factory.annotation;\npublic @interface Qualifier { String value() default \"\"; }\n",
+    ),
+    ("src/app/Notifier.java", "package app;\npublic interface Notifier {}\n"),
+    (
+        "src/app/Email.java",
+        "package app;\nimport org.springframework.stereotype.Component;\n@Component\nclass Email implements Notifier {}\n",
+    ),
+];
+
+const SMS: &str = "package app;\nimport org.springframework.stereotype.Component;\n@Component(\"sms\")\nclass Sms implements Notifier {}\n";
+
+const ALERTS: &str = "package app;\nimport org.springframework.beans.factory.annotation.Qualifier;\nimport org.springframework.stereotype.Component;\n@Component\nclass Alerts {\n    Alerts(@Qualifier(\"sms\") Notifier channel, Notifier other) {}\n}\n";
+
+fn spring_project() -> TempProject {
+    let mut files = vec![
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Sms.java", SMS),
+        ("src/app/Alerts.java", ALERTS),
+    ];
+    files.extend_from_slice(SPRING_FILES);
+    TempProject::new(&files)
+}
+
+/// 每个标记一行：`名字 方向 -> 目标文件:行 resolution, ...`，按来源位置排好
+fn bean_markers(client: &mut Client, url: &Url) -> Vec<String> {
+    let result = client.request_raw(
+        "java-analyzer/springBeanMarkers",
+        json!({ "textDocument": { "uri": url } }),
+    );
+    result["markers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let targets: Vec<String> = m["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    let uri = t["location"]["uri"].as_str().unwrap();
+                    format!(
+                        "{}:{} {}",
+                        uri.rsplit('/').next().unwrap(),
+                        t["location"]["range"]["start"]["line"],
+                        t["resolution"].as_str().unwrap()
+                    )
+                })
+                .collect();
+            format!(
+                "{} {} -> {}",
+                m["name"].as_str().unwrap(),
+                m["direction"].as_str().unwrap(),
+                targets.join(", ")
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn spring_bean_markers_follow_edits_in_other_files() {
+    let project = spring_project();
+    let capabilities =
+        json!({ "experimental": { "java-analyzer/springBeanMarkersChanged": true } });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let alerts = project.url("src/app/Alerts.java");
+    client.open(&alerts, ALERTS);
+    // 导入完成时通知一次
+    client.wait_notification("java-analyzer/springBeanMarkersChanged", |_| true);
+    wait_until_loaded(&mut client, &project);
+
+    let result = client.request_raw(
+        "java-analyzer/springBeanMarkers",
+        json!({ "textDocument": { "uri": alerts } }),
+    );
+    let markers = result["markers"].as_array().unwrap();
+    // 同一行的两个形参各有自己的范围
+    assert_eq!(
+        markers[0]["range"]["start"],
+        position_of(ALERTS, "channel", 0, 0),
+        "{result}"
+    );
+    assert_eq!(
+        markers[1]["range"]["start"],
+        position_of(ALERTS, "other", 0, 0),
+        "{result}"
+    );
+    assert_eq!(
+        bean_markers(&mut client, &alerts),
+        [
+            "channel toBean -> Sms.java:3 resolved",
+            "other toBean -> Email.java:3 candidate, Sms.java:3 candidate",
+        ]
+    );
+
+    // 另一个文件里去掉 `@Component`（不保存）：通知客户端，`channel` 不再有目标，`other` 只剩 Email
+    let sms = project.url("src/app/Sms.java");
+    client.open(&sms, SMS);
+    client.notifications.clear();
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": sms, "version": 2 },
+            "contentChanges": [{ "text": SMS.replace("@Component(\"sms\")\n", "") }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springBeanMarkersChanged", |_| true);
+    assert_eq!(
+        bean_markers(&mut client, &alerts),
+        ["other toBean -> Email.java:3 resolved"]
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_bean_markers_changed_needs_the_client_capability() {
+    let project = spring_project();
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let alerts = project.url("src/app/Alerts.java");
+    client.open(&alerts, ALERTS);
+    wait_until_loaded(&mut client, &project);
+    // 通知合并后会晚一个窗口才发：等过窗口再看有没有收到
+    std::thread::sleep(
+        crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500),
+    );
+    assert_eq!(bean_markers(&mut client, &alerts).len(), 2);
+    assert!(
+        !client
+            .notifications
+            .iter()
+            .any(|n| n.method == "java-analyzer/springBeanMarkersChanged"),
+        "{:?}",
+        client.notifications
+    );
+    client.shutdown();
+}
+
+#[test]
+fn spring_bean_markers_changed_is_coalesced() {
+    let project = spring_project();
+    let capabilities =
+        json!({ "experimental": { "java-analyzer/springBeanMarkersChanged": true } });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let alerts = project.url("src/app/Alerts.java");
+    client.open(&alerts, ALERTS);
+    let sms = project.url("src/app/Sms.java");
+    client.open(&sms, SMS);
+    wait_until_loaded(&mut client, &project);
+    // 等导入完成的那次通知发出去再开始计数
+    let settle = crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500);
+    std::thread::sleep(settle);
+    bean_markers(&mut client, &alerts);
+    client.notifications.clear();
+
+    // 连续输入：接连几次修改只通知一次
+    for version in 2..7 {
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": sms, "version": version },
+                "contentChanges": [{ "text": format!("{SMS}// {version}\n") }],
+            }),
+        );
+    }
+    client.wait_notification("java-analyzer/springBeanMarkersChanged", |_| true);
+    std::thread::sleep(settle);
+    bean_markers(&mut client, &alerts);
+    let count = |client: &Client| {
+        client
+            .notifications
+            .iter()
+            .filter(|n| n.method == "java-analyzer/springBeanMarkersChanged")
+            .count()
+    };
+    assert_eq!(count(&client), 0, "{:?}", client.notifications);
+
+    // 之后单独的一次修改仍然通知一次
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": sms, "version": 7 },
+            "contentChanges": [{ "text": SMS }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springBeanMarkersChanged", |_| true);
     client.shutdown();
 }

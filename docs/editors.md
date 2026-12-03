@@ -305,6 +305,53 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
   返回错误 `RequestFailed`。
 - Gradle 工程的依赖取自编译类路径，只在 `runtimeOnly` 里声明的依赖不在其中。
 
+### `java-analyzer/springBeanMarkers`
+
+一个已打开的 Java 文件里全部 Spring 注入关系，两个方向一次给出，供编辑器在行侧画图标：
+注入点（字段、形参）跳到它收到的 Bean，Bean 定义（类、`@Bean` 方法）跳到收到它的注入点。
+配对规则和注入点上的跳转到实现、Bean 上的查找引用相同，只是不用每个位置各发一次请求。
+
+```jsonc
+// 参数
+{ "textDocument": { "uri": "file:///.../OwnerController.java" } }
+// 结果
+{
+  "markers": [
+    {
+      "range": { "start": { "line": 9, "character": 52 }, "end": { "line": 9, "character": 57 } },
+      "name": "clock",
+      "direction": "toBean",            // 或 "toInjectionPoint"
+      "targets": [
+        {
+          "location": { "uri": "file:///.../AppConfig.java", "range": { ... } },
+          "label": "clock · AppConfig.clock()",
+          "resolution": "resolved"      // 或 "candidate"
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `range` 是本文件里字段名、形参名、类名或 `@Bean` 方法名的范围；目标的 `range` 是对方的名字。
+  位置用协商的编码。标记按 `range`、方向排序，目标按 URI 和范围排序；没有目标的标记不列出，
+  `markers` 为空表示这个文件没有注入关系。
+- `resolution`：单值注入点只配到一个 Bean（含 `@Qualifier`、`@Primary`、按名字决出的）、
+  以及 `List` / `Map` 等集合注入的每个成员是 `resolved`；单值注入点仍有多个可选 Bean 时每条都是
+  `candidate`。同一条关系两个方向的值相同。只看工作区里的定义：profile、条件装配和依赖库里
+  自动配置的 Bean 不在其中。
+- 构造器把形参赋给的字段（`this.clock = clock`）也是 `toBean` 标记；Bean 的
+  `toInjectionPoint` 只列形参。
+- 工程还在导入时，请求等导入完成再回答；可以用 `$/cancelRequest` 取消，执行中遇到新的编辑
+  回复 `ContentModified`。
+
+别的文件改了（例如另一个类的 `@Qualifier`）也会改变已打开文件的标记。客户端在 `initialize`
+的 `capabilities.experimental` 里声明 `"java-analyzer/springBeanMarkersChanged": true` 时，
+服务器应用了 Java 文件或构建文件的修改、以及导入完成之后发送通知
+`java-analyzer/springBeanMarkersChanged`（参数为空对象），客户端据此重新请求可见文件的标记。
+通知会合并：第一次修改之后约 300 毫秒才发，这期间的修改只算一次，连续输入时最多每 300 毫秒一次。
+没有声明的客户端不会收到它。
+
 ## 调试（Debug Adapter Protocol）
 
 `java-analyzer dap` 在标准输入输出上运行一个调试适配器（DAP，分帧方式和 LSP 一样）。

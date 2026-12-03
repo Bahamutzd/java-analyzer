@@ -62,6 +62,7 @@ pub use salsa::Cancelled;
 
 pub use crate::{
     assists::{Assist, AssistKind},
+    beans::{BeanMarker, BeanMarkerDirection, BeanMarkerTarget},
     change_signature::SignatureUpdate,
     code_lens::{CodeLens, CodeLensKind},
     formatting::{BlankLineOptions, BraceStyle, FormatOptions, SpacingOptions},
@@ -861,6 +862,15 @@ impl Analysis {
                 .filter_map(|decl| decl.name())
                 .find(|n| n.text().as_str() == name)
                 .map(|n| n.syntax().text_range().start())
+        })
+    }
+
+    /// 文件里的 Spring 注入关系，两个方向（编辑器的行侧图标用）。
+    pub fn spring_bean_markers(&self, file_id: FileId) -> Cancellable<Vec<BeanMarker>> {
+        self.with_db(|db| {
+            Self::file(db, file_id)
+                .map(|file| beans::bean_markers(db, file))
+                .unwrap_or_default()
         })
     }
 

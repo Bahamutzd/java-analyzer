@@ -1046,6 +1046,69 @@ pub fn inlay_hint(
     ))
 }
 
+pub fn spring_bean_markers(
+    snap: Snapshot,
+    params: lsp_ext::SpringBeanMarkersParams,
+) -> anyhow::Result<lsp_ext::SpringBeanMarkersResult> {
+    use lsp_ext::{SpringBeanDirection, SpringBeanResolution};
+    let file_id = snap.file_id(&params.text_document.uri)?;
+    let doc = snap.doc(file_id)?;
+    let found = snap.analysis.spring_bean_markers(file_id)?;
+    // 目标常在别的文件：每个文件只取一次文本和行索引
+    let mut docs: std::collections::HashMap<FileId, Option<(Url, Doc)>> = Default::default();
+    let mut markers = Vec::with_capacity(found.len());
+    for marker in found {
+        let mut targets = Vec::with_capacity(marker.targets.len());
+        for target in marker.targets {
+            let entry = match docs.entry(target.file_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let url = snap.url(target.file_id);
+                    let target_doc = url.map(|url| snap.doc(target.file_id).map(|d| (url, d)));
+                    e.insert(target_doc.transpose()?)
+                }
+            };
+            let Some((url, target_doc)) = entry else {
+                continue;
+            };
+            targets.push(lsp_ext::SpringBeanTarget {
+                location: lsp::Location {
+                    uri: url.clone(),
+                    range: target_doc.range(target.range),
+                },
+                label: target.label,
+                resolution: if target.resolved {
+                    SpringBeanResolution::Resolved
+                } else {
+                    SpringBeanResolution::Candidate
+                },
+            });
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        targets.sort_by(|a, b| {
+            let key = |t: &lsp_ext::SpringBeanTarget| {
+                let r = t.location.range;
+                (r.start.line, r.start.character, r.end.line, r.end.character)
+            };
+            (a.location.uri.as_str(), key(a)).cmp(&(b.location.uri.as_str(), key(b)))
+        });
+        // 同一个文件里重复声明的类会让同一条关系出现两次
+        targets.dedup_by(|a, b| a.location == b.location);
+        markers.push(lsp_ext::SpringBeanMarker {
+            range: doc.range(marker.range),
+            name: marker.name.to_string(),
+            direction: match marker.direction {
+                ide::BeanMarkerDirection::ToBean => SpringBeanDirection::ToBean,
+                ide::BeanMarkerDirection::ToInjectionPoint => SpringBeanDirection::ToInjectionPoint,
+            },
+            targets,
+        });
+    }
+    Ok(lsp_ext::SpringBeanMarkersResult { markers })
+}
+
 pub fn code_lens(
     snap: Snapshot,
     params: lsp::CodeLensParams,

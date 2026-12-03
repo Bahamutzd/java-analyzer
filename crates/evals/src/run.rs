@@ -774,6 +774,49 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
+            Expectation::BeanMarkers {
+                at,
+                to_bean,
+                expected,
+            } => {
+                let position = self.position(at)?;
+                let direction = if *to_bean {
+                    ide::BeanMarkerDirection::ToBean
+                } else {
+                    ide::BeanMarkerDirection::ToInjectionPoint
+                };
+                let markers = self
+                    .analysis
+                    .spring_bean_markers(position.file_id)
+                    .map_err(|_| CANCELLED)?;
+                let marker = markers.iter().find(|m| {
+                    m.direction == direction && contains(m.range, u32::from(position.offset))
+                });
+                let mut actual: Vec<String> = Vec::new();
+                for target in marker.map_or(&[][..], |m| &m.targets[..]) {
+                    let name = self
+                        .scenario
+                        .markers
+                        .iter()
+                        .find(|(_, m)| {
+                            target.file_id == FileId(m.file as u32)
+                                && contains(target.range, m.offset)
+                        })
+                        .map_or_else(|| format!("?{:?}", target.range), |(name, _)| name.clone());
+                    actual.push(if target.resolved {
+                        name
+                    } else {
+                        format!("{name}?")
+                    });
+                }
+                let mut wanted = expected.clone();
+                actual.sort();
+                wanted.sort();
+                if actual != wanted {
+                    return Err(format!("应当是 {wanted:?}，实际: {actual:?}"));
+                }
+                Ok(())
+            }
             Expectation::Hover {
                 at,
                 contains,

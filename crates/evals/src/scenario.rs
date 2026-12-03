@@ -188,6 +188,12 @@ pub enum Expectation {
         at: String,
         expected: Vec<String>,
     },
+    /// Spring 注入关系的行侧标记：`at` 所在的标记、方向和全部目标（`?` 结尾表示候选）
+    BeanMarkers {
+        at: String,
+        to_bean: bool,
+        expected: Vec<String>,
+    },
     Hover {
         at: String,
         contains: String,
@@ -429,6 +435,22 @@ fn parse_expectation(line: &str) -> Result<Option<Expectation>, String> {
             Expectation::Refs {
                 at,
                 expected: head[3..].to_vec(),
+            }
+        }
+        Some("beans") => {
+            let at = word(arg(1))?;
+            let to_bean = match arg(2).map(String::as_str) {
+                Some("toBean") => true,
+                Some("toInjectionPoint") => false,
+                _ => return Err("格式: beans 标记 toBean|toInjectionPoint = 标记[?]...".to_owned()),
+            };
+            if arg(3).map(String::as_str) != Some("=") {
+                return Err("格式: beans 标记 toBean|toInjectionPoint = 标记[?]...".to_owned());
+            }
+            Expectation::BeanMarkers {
+                at,
+                to_bean,
+                expected: head[4..].to_vec(),
             }
         }
         Some("hover") => {

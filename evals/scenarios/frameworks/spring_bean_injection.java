@@ -212,6 +212,16 @@ package demo;
 class Plain {
     Plain(/*@serviceType3*/OwnerService /*@plainParam*/owners) {}
 }
+//- /src/main/java/demo/Alerts.java
+package demo;
+
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.stereotype.Component;
+
+@Component
+class Alerts {
+    Alerts(@Qualifier("sms") Notifier /*@channel*/channel, Notifier /*@fallback*/fallback) {}
+}
 //- /src/test/java/demo/TestNotifier.java root:test
 package demo;
 
@@ -250,12 +260,31 @@ class OwnerServiceTest {
 //? impl clockField -> clockBean
 //? impl clockParam -> clockBean
 //? impl plainParam -> plainParam
-//? refs email = primaryField allField mapField testAll
+//? refs email = primaryField allField mapField testAll fallback
 //? refs push = allField mapField testAll
 //? refs clockBean = ctorClock clockParam
 //? refs auditBean = resField allField mapField testAll
 //? refs ownerRepo = repoType repoField
 //? refs ownerService = serviceType serviceType2 ctorParam serviceType3
+//? beans setterParam toBean = json? xml?
+//? beans xmlByName toBean = xml
+//? beans xml toInjectionPoint = xmlByName setterParam?
+//? beans json toInjectionPoint = setterParam?
+//? beans smsField toBean = sms
+//? beans primaryField toBean = email
+//? beans channel toBean = sms
+//? beans fallback toBean = email
+//? beans ctorParam toBean = ownerService
+//? beans ctorClock toBean = clockBean
+//? beans clockField toBean = clockBean
+//? beans clockBean toInjectionPoint = ctorClock clockParam
+//? beans ownerService toInjectionPoint = ctorParam
+//? beans plainParam toBean =
+//? beans allField toBean = email sms push auditBean
+//? beans testAll toBean = email sms push auditBean testNotifier
+//? beans anyStoreField toBean = ownerStore? stringStore?
+//? beans sms toInjectionPoint = smsField allField mapField testAll channel
+//? beans testNotifier toInjectionPoint = testAll
 //? hover primaryField ~ "`emailNotifier` → `EmailNotifier`"
 //? hover ctorClock ~ "`clock` → `AppConfig.clock()`"
 //? hover resField ~ "`auditNotifier` → `AppConfig.audit()`"
