@@ -193,7 +193,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
 
 /// 文件在工程里的角色。单独做成查询：文件集合变化时只要这个文件的角色没变，依赖它的结果就不失效。
 #[salsa::tracked]
-fn file_kind_of(db: &dyn Db, file: SourceFile) -> Option<FileKind> {
+pub(crate) fn file_kind_of(db: &dyn Db, file: SourceFile) -> Option<FileKind> {
     workspace(db)
         .files(db)
         .get(file.file_id(db))

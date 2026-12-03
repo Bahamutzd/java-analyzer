@@ -450,11 +450,7 @@ pub fn class_in_origin(db: &dyn Db, binary_name: &str, origin: ClassOrigin) -> O
 /// 源码文件 `file` 里声明的类 `binary_name` 的 id。
 /// 文件不在工作区类索引里（打开的库源码文件）时是类路径上的那一份（没有时是主副本）。
 pub fn class_in_file(db: &dyn Db, file: SourceFile, binary_name: &str) -> ClassId {
-    if let Some(base_db::FileKind::Library { container }) = workspace(db)
-        .files(db)
-        .get(file.file_id(db))
-        .map(|entry| entry.kind)
-    {
+    if let Some(FileKind::Library { container }) = crate::visibility::file_kind_of(db, file) {
         return container
             .and_then(|c| class_in_origin(db, binary_name, ClassOrigin::Binary { container: c }))
             .or_else(|| binary_class(db, binary_name))
