@@ -710,7 +710,8 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
             }
         }
     }
-    // 单根打开一个 Maven 模块时，把同一父目录下共享同一 parent 坐标的兄弟模块也补成根：
+    // 单根打开一个 Maven 模块时，把本地父 POM 聚合的其他模块、或同一父目录下共享同一 parent 坐标的
+    // 兄弟模块也补成根：
     // 工程没有根 pom（模块平铺）时兄弟模块全成了依赖库，单根又不会触发坐标链接，
     // 跨模块跳转就落不到源码上。多根打开时各自已经链接，不需要再扫。
     if expanded.len() == 1 {
@@ -1493,6 +1494,74 @@ mod tests {
         };
         assert_eq!(names("hyphen/foo"), ["bar", "foo"]);
         assert_eq!(names("glued/one"), ["one"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 父 POM 放在同级目录、用 `<modules>` 聚合 `../app`、`../common`，坐标互不相关：只打开 `app`
+    /// 也能把 `common` 补成根，跳转落到它的源码上。
+    #[test]
+    fn single_module_root_discovers_modules_of_its_aggregating_parent() {
+        let dir = std::env::temp_dir().join(format!("ja-aggregated-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let parent = "<parent><groupId>legacy-parent</groupId><artifactId>platform-parent</artifactId>\
+                      <version>1.0.0</version><relativePath>../parent/pom.xml</relativePath></parent>";
+        write(
+            "parent/pom.xml",
+            "<project><groupId>legacy-parent</groupId><artifactId>platform-parent</artifactId>\
+             <version>1.0.0</version><packaging>pom</packaging>\
+             <modules><module>../app</module><module>../common/pom.xml</module></modules></project>",
+        );
+        write(
+            "app/pom.xml",
+            &format!(
+                "<project>{parent}<groupId>com.example.app</groupId><artifactId>app</artifactId>\
+                 <dependencies><dependency><groupId>com.example.common</groupId>\
+                 <artifactId>common</artifactId><version>1.0.0</version></dependency></dependencies>\
+                 </project>"
+            ),
+        );
+        write(
+            "common/pom.xml",
+            &format!(
+                "<project>{parent}<groupId>com.example.common</groupId>\
+                 <artifactId>common</artifactId></project>"
+            ),
+        );
+        // 不在父 POM 的 `<modules>` 里的同级目录不拉进来
+        write(
+            "other/pom.xml",
+            &format!("<project>{parent}<groupId>com.example.other</groupId><artifactId>other</artifactId></project>"),
+        );
+        let options = LoadOptions {
+            jdk_home: None,
+            maven_use_cli: false,
+            gradle_allow_run: false,
+        };
+        let loaded = load_projects(&[dir.join("app")], &options);
+        let mut names: Vec<String> = loaded
+            .graph
+            .modules
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["app", "common"]);
+        assert_eq!(module_deps(&loaded.graph, "app"), ["common"]);
+
+        // 父 POM 没有聚合这个模块：仍按坐标判断，坐标不相关就不补
+        let loaded = load_projects(&[dir.join("other")], &options);
+        let names: Vec<&str> = loaded
+            .graph
+            .modules
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
+        assert_eq!(names, ["other"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

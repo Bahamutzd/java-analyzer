@@ -279,13 +279,18 @@ pub(crate) fn pom_coordinates(path: &Path) -> Option<(String, String)> {
 /// 不会做坐标链接，跨模块跳转全落到 jar 的物化文件上；这些兄弟目录补成根后链接才生效。
 /// parent 坐标不同的邻居不扫进来。
 ///
-/// 只认工程自己的 parent：parent 的 groupId 和模块的相同或互为前缀，前缀后面接 `.`、`-` 或 `_`
+/// 本地的父 POM 在 `<modules>` 里聚合了这个模块时，直接取它聚合的其他模块（见
+/// [`aggregated_module_roots`]）。否则只认工程自己的 parent：parent 的 groupId 和模块的相同或互为前缀，前缀后面接 `.`、`-` 或 `_`
 /// （`com.corp` 和 `com.corp.team`、`acme` 和 `acme-foo`）。继承 `spring-boot-starter-parent` 这类第三方 parent 的工程，同一个目录下
 /// 往往还放着许多不相干的工程也继承它，不能都当成兄弟模块。
 pub(crate) fn sibling_reactor_roots(root: &Path) -> Vec<PathBuf> {
     let Some(pom) = read_raw_pom(&root.join("pom.xml")) else {
         return Vec::new();
     };
+    let aggregated = aggregated_module_roots(root, &pom);
+    if !aggregated.is_empty() {
+        return aggregated;
+    }
     let Some(parent) = pom.parent else {
         return Vec::new();
     };
@@ -328,6 +333,71 @@ pub(crate) fn sibling_reactor_roots(root: &Path) -> Vec<PathBuf> {
             })
         })
         .collect()
+}
+
+/// 模块按 `relativePath`（默认 `../pom.xml`）找到的本地父 POM 在 `<modules>` 里列出了这个模块时，
+/// 父 POM 聚合的其他模块目录。父 POM 放在同级目录（`../parent/pom.xml`）、用 `../app`、`../common`
+/// 聚合模块的工程，坐标不必相关，只打开一个模块也能把别的模块补成根。
+fn aggregated_module_roots(root: &Path, pom: &RawPom) -> Vec<PathBuf> {
+    let Some(parent) = &pom.parent else {
+        return Vec::new();
+    };
+    let relative = parent.relative_path.as_deref().unwrap_or("../pom.xml");
+    if relative.is_empty() {
+        return Vec::new();
+    }
+    let mut parent_pom = root.join(relative);
+    if parent_pom.is_dir() {
+        parent_pom = parent_pom.join("pom.xml");
+    }
+    let Some(aggregator) =
+        read_raw_pom(&parent_pom).filter(|aggregator| aggregator.artifact == parent.artifact)
+    else {
+        return Vec::new();
+    };
+    let dir = normalize(parent_pom.parent().unwrap_or(Path::new(".")));
+    let root = normalize(root);
+    let modules: Vec<PathBuf> = aggregator
+        .modules
+        .iter()
+        .map(|module| {
+            let path = normalize(&dir.join(module));
+            // `<module>` 也可以直接写 pom 文件
+            if path.is_file() {
+                path.parent().map(Path::to_path_buf).unwrap_or(path)
+            } else {
+                path
+            }
+        })
+        .filter(|path| path.join("pom.xml").is_file())
+        .collect();
+    if !modules.contains(&root) {
+        return Vec::new();
+    }
+    let mut res: Vec<PathBuf> = Vec::new();
+    for module in modules {
+        if module != root && !res.contains(&module) {
+            res.push(module);
+        }
+    }
+    res
+}
+
+/// 按字面化简路径里的 `.` 和 `..`（不访问文件系统）：`/w/app/../parent` → `/w/parent`。
+fn normalize(path: &Path) -> PathBuf {
+    let mut res = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !res.pop() {
+                    res.push("..");
+                }
+            }
+            other => res.push(other.as_os_str()),
+        }
+    }
+    res
 }
 
 fn read_raw_pom(path: &Path) -> Option<RawPom> {
