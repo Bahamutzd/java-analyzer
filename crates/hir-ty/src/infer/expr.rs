@@ -1065,8 +1065,16 @@ impl InferCtx<'_> {
     /// `require_no_lombok` 为 `false` 时只要求继承链完整（用于解析简单名：父类的 Lombok
     /// 注解不会凭空引入子类可见的未知变量）；为 `true` 时额外要求继承链里不涉及 Lombok
     /// （用于无限定方法调用）。
+    ///
+    /// 用了 Lombok 的文件里简单名照常报：Lombok 凭空生成、又能直接用简单名访问的变量只有日志器
+    /// 字段，展开时已经加上了；它生成的方法由 `require_no_lombok` 管。
     fn can_report_unqualified(&self, require_no_lombok: bool) -> bool {
-        if self.suppress_unresolved {
+        let suppressed = if require_no_lombok {
+            self.suppress_unresolved
+        } else {
+            self.no_jdk
+        };
+        if suppressed {
             return false;
         }
         let ok = |class: ClassId| {

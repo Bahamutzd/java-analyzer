@@ -404,6 +404,8 @@ pub struct LombokConfig {
     pub no_is_prefix: bool,
     /// `lombok.log.fieldName`
     pub log_field_name: Option<String>,
+    /// `lombok.log.custom.declaration`（`@CustomLog` 的日志器）：`[日志器类型 ]工厂类型.方法(参数)`
+    pub log_custom_declaration: Option<String>,
 }
 
 impl LombokConfig {
@@ -431,6 +433,7 @@ impl LombokConfig {
                     "lombok.accessors.prefix" => self.prefixes.clear(),
                     "lombok.getter.noisprefix" => self.no_is_prefix = false,
                     "lombok.log.fieldname" => self.log_field_name = None,
+                    "lombok.log.custom.declaration" => self.log_custom_declaration = None,
                     _ => {}
                 }
                 continue;
@@ -459,6 +462,9 @@ impl LombokConfig {
                 ("lombok.getter.noisprefix", '=') => self.no_is_prefix = flag,
                 ("lombok.log.fieldname", '=') if !value.is_empty() => {
                     self.log_field_name = Some(value.to_owned())
+                }
+                ("lombok.log.custom.declaration", '=') if !value.is_empty() => {
+                    self.log_custom_declaration = Some(value.to_owned())
                 }
                 _ => {}
             }
@@ -649,8 +655,36 @@ fn has_constructor(data: &ClassData, types: &[&str]) -> bool {
     })
 }
 
-/// 日志注解 → 日志器类型。
-fn logger_type(annotations: &[SmolStr]) -> Option<&'static str> {
+/// 日志注解 → 日志器字段的类型。`@CustomLog` 的类型来自 `lombok.log.custom.declaration`；
+/// 没有配置时字段照样生成（类型未知），名字能解析，对它的调用也不会误报。
+fn logger_type(annotations: &[SmolStr], config: &LombokConfig) -> Option<TypeRef> {
+    if has(annotations, "CustomLog") {
+        return Some(
+            config
+                .log_custom_declaration
+                .as_deref()
+                .and_then(custom_logger_type)
+                .map_or(TypeRef::Error, |name| TypeRef::class(&name)),
+        );
+    }
+    builtin_logger_type(annotations).map(TypeRef::class)
+}
+
+/// `lombok.log.custom.declaration` 里的日志器类型（二进制名）：写了日志器类型时是它，否则是工厂类型
+/// （`com.foo.Log com.foo.LogFactory.create(TOPIC)` → `com/foo/Log`，`com.foo.Log.get(NAME)` →
+/// `com/foo/Log`）。嵌套类按包名处理。
+fn custom_logger_type(declaration: &str) -> Option<String> {
+    let head = declaration.split('(').next()?.trim();
+    let mut parts = head.split_whitespace();
+    let first = parts.next()?;
+    let ty = match parts.next() {
+        Some(_) => first,
+        None => first.rsplit_once('.')?.0,
+    };
+    (!ty.is_empty()).then(|| ty.replace('.', "/"))
+}
+
+fn builtin_logger_type(annotations: &[SmolStr]) -> Option<&'static str> {
     const LOGGERS: &[(&str, &str)] = &[
         ("Slf4j", "org/slf4j/Logger"),
         ("XSlf4j", "org/slf4j/ext/XLogger"),
@@ -1243,7 +1277,7 @@ pub(crate) fn apply(
         "FieldDefaults",
     ];
     let any_class_annotation = CLASS_LEVEL.iter().any(|name| has(&class_ann, name));
-    let logger = logger_type(&class_ann);
+    let logger = logger_type(&class_ann, config);
     if !any_class_annotation
         && !any_field_annotation
         && logger.is_none()
@@ -1410,7 +1444,7 @@ pub(crate) fn apply(
         if data.field_named(log_name).is_none() {
             data.fields.push(FieldData {
                 name: Name::new(log_name),
-                ty: TypeRef::class(logger),
+                ty: logger,
                 flags: Modifiers(
                     Modifiers::PRIVATE
                         | Modifiers::STATIC
@@ -1667,6 +1701,34 @@ mod tests {
         assert_eq!(config.prefixes, vec!["m".to_owned()]);
         assert!(config.no_is_prefix);
         assert_eq!(config.log_field_name.as_deref(), Some("LOG"));
+    }
+
+    #[test]
+    fn custom_log_declaration_gives_logger_type() {
+        let declaration = "com.foo.Log com.foo.LogFactory.create(TOPIC)";
+        let mut config = super::LombokConfig::default();
+        config.apply_file(&format!("lombok.log.custom.declaration = {declaration}\n"));
+        assert_eq!(config.log_custom_declaration.as_deref(), Some(declaration));
+        assert_eq!(
+            super::custom_logger_type(declaration).as_deref(),
+            Some("com/foo/Log")
+        );
+        assert_eq!(
+            super::custom_logger_type("com.foo.MyLog.get(NAME)(TOPIC,NAME)").as_deref(),
+            Some("com/foo/MyLog")
+        );
+        let annotations = [smol_str::SmolStr::new("CustomLog")];
+        assert_eq!(
+            super::logger_type(&annotations, &config),
+            Some(super::TypeRef::class("com/foo/Log"))
+        );
+        // 没有配置：字段照样生成，类型未知
+        assert_eq!(
+            super::logger_type(&annotations, &super::LombokConfig::default()),
+            Some(super::TypeRef::Error)
+        );
+        config.apply_file("clear lombok.log.custom.declaration\n");
+        assert_eq!(config.log_custom_declaration, None);
     }
 
     /// Lombok 按不分大小写的方式查配置键（`ConfigurationKey` 的 `CASE_INSENSITIVE_ORDER`）；

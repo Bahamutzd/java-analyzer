@@ -3466,7 +3466,7 @@ package app;
 import lombok.Data;
 public class SubImportingLombok extends BaseAnnotated {
     void method() {
-        Object value = suppressedByOwnLombokImport;
+        Object value = undefinedWithOwnLombokImport;
     }
 }
 "#,
@@ -3483,6 +3483,10 @@ public class SubImportingLombok extends BaseAnnotated {
                 ("/app/SubOfQualifiedNested.java", "undefinedQualifiedNested"),
                 ("/app/SubOfAnnotated.java", "undefinedAnnotated"),
                 ("/app/SubOfQualified.java", "undefinedQualified"),
+                (
+                    "/app/SubImportingLombok.java",
+                    "undefinedWithOwnLombokImport"
+                ),
             ],
             "{errors:?}"
         );
@@ -3491,6 +3495,60 @@ public class SubImportingLombok extends BaseAnnotated {
                 .iter()
                 .any(|(_, code, _)| *code == DiagnosticCode::UnresolvedMethod),
             "unqualified method calls on a Lombok superclass should stay suppressed: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn lombok_file_reports_unresolved_names_but_not_its_logger() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/extern/slf4j/Slf4j.java
+package lombok.extern.slf4j;
+public @interface Slf4j {}
+//- /lombok/CustomLog.java
+package lombok;
+public @interface CustomLog {}
+//- /org/slf4j/Logger.java
+package org.slf4j;
+public interface Logger { void info(String msg); }
+//- /app/DatasetService.java
+package app;
+import lombok.extern.slf4j.Slf4j;
+@Slf4j
+public class DatasetService {
+    void run() {
+        log.info("start");
+        Object mapper = datasetMapper;
+        data.toString();
+    }
+}
+//- /app/Custom.java
+package app;
+import lombok.CustomLog;
+@CustomLog
+public class Custom {
+    void run() {
+        log.info("start");
+        Object value = undefinedInCustom;
+    }
+}
+"#,
+        );
+        let names: Vec<(&str, &str)> = errors
+            .iter()
+            .map(|(path, code, text)| {
+                assert_eq!(*code, DiagnosticCode::UnresolvedName, "{errors:?}");
+                (path.as_str(), text.as_str())
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("/app/DatasetService.java", "datasetMapper"),
+                ("/app/DatasetService.java", "data"),
+                ("/app/Custom.java", "undefinedInCustom"),
+            ],
+            "{errors:?}"
         );
     }
 }

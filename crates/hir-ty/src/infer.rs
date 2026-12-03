@@ -539,6 +539,8 @@ pub(crate) struct InferCtx<'a> {
     yield_tys: Vec<Vec<Ty>>,
     /// 是否抑制"无法解析"类诊断（没有 JDK、文件用了 Lombok 等会凭空生成成员的工具）
     suppress_unresolved: bool,
+    /// 没有 JDK：连不带限定的简单名也不报"无法解析"（见 `can_report_unqualified`）
+    no_jdk: bool,
     /// 体里声明的局部类 / 记录 / 接口 / 枚举的名字
     local_type_names: FxHashSet<Name>,
     /// `instanceof` 模式变量的作用域
@@ -603,6 +605,7 @@ impl<'a> InferCtx<'a> {
             ret_expected: Vec::new(),
             yield_tys: Vec::new(),
             suppress_unresolved: no_jdk || generated_members,
+            no_jdk,
             local_type_names: FxHashSet::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),
             uncertain_locals: FxHashSet::default(),
