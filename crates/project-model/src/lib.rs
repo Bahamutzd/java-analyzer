@@ -1467,6 +1467,32 @@ mod tests {
             .map(|m| m.name.as_str())
             .collect();
         assert_eq!(names, ["one"]);
+
+        // 模块自己的 groupId 用连字符接在 parent 的 groupId 后面（`acme` 和 `acme-foo`）也算工程自己的
+        // parent；只是字符串前缀的（`acme` 和 `acmecorp`）不算
+        let hyphen = |module_group: &str, artifact: &str| {
+            format!(
+                "<project><parent><groupId>acme</groupId><artifactId>acme-parent</artifactId>\
+                 <version>1</version></parent><groupId>{module_group}</groupId>\
+                 <artifactId>{artifact}</artifactId><version>1</version></project>"
+            )
+        };
+        write("hyphen/foo/pom.xml", hyphen("acme-foo", "foo"));
+        write("hyphen/bar/pom.xml", hyphen("acme_bar", "bar"));
+        write("glued/one/pom.xml", hyphen("acmecorp", "one"));
+        write("glued/two/pom.xml", hyphen("acmecorp", "two"));
+        let names = |root: &str| {
+            let mut names: Vec<String> = load_projects(&[dir.join(root)], &options)
+                .graph
+                .modules
+                .iter()
+                .map(|m| m.name.clone())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names("hyphen/foo"), ["bar", "foo"]);
+        assert_eq!(names("glued/one"), ["one"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
