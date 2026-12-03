@@ -293,10 +293,13 @@ pub fn lookup_class_from(
     let Some((module, test)) = file_place(db, from) else {
         // 散落文件、库源码文件：自己声明的那份优先；库源码文件里引用的是类路径上的类；否则主副本
         let declared = class_in_origin(db, binary_name, ClassOrigin::Source { file: from, idx: 0 });
-        let library = || {
-            matches!(file_kind_of(db, from), Some(FileKind::Library))
-                .then(|| crate::binary_class(db, binary_name))
-                .flatten()
+        let library = || match file_kind_of(db, from) {
+            Some(FileKind::Library { container }) => container
+                .and_then(|c| {
+                    class_in_origin(db, binary_name, ClassOrigin::Binary { container: c })
+                })
+                .or_else(|| crate::binary_class(db, binary_name)),
+            _ => None,
         };
         return Some(declared.or_else(library).unwrap_or(primary));
     };

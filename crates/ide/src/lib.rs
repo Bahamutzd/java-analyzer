@@ -269,7 +269,7 @@ impl AnalysisHost {
                     }
                     None => {
                         let durability = match kind {
-                            FileKind::Library => salsa::Durability::HIGH,
+                            FileKind::Library { .. } => salsa::Durability::HIGH,
                             FileKind::Workspace { .. } => source_durability,
                         };
                         let source = SourceFile::builder(file_id, text, name, dir)
@@ -883,14 +883,23 @@ impl Analysis {
     }
 
     /// 依赖库里的类在哪里能找到源码。
-    pub fn library_class_info(&self, binary_name: &str) -> Cancellable<Option<LibraryClassInfo>> {
-        self.with_db(|db| library::library_class_info(db, binary_name))
+    pub fn library_class_info(
+        &self,
+        binary_name: &str,
+        container: Option<u32>,
+    ) -> Cancellable<Option<LibraryClassInfo>> {
+        self.with_db(|db| library::library_class_info(db, binary_name, container))
     }
 
     /// 没有源码时，按 class 文件的签名生成一份只读的 Java 桩代码。
     /// `decompile` 为真时方法体从字节码反编译，否则只有签名。
-    pub fn class_stub(&self, binary_name: &str, decompile: bool) -> Cancellable<Option<String>> {
-        self.with_db(|db| library::class_stub(db, binary_name, decompile))
+    pub fn class_stub(
+        &self,
+        binary_name: &str,
+        container: Option<u32>,
+        decompile: bool,
+    ) -> Cancellable<Option<String>> {
+        self.with_db(|db| library::class_stub(db, binary_name, container, decompile))
     }
 
     /// 工作区源码里声明了二进制名为 `binary_name`（`a/b/Outer$Inner`）的类的文件。

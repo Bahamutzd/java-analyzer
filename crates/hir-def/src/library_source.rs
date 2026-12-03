@@ -146,10 +146,17 @@ fn outermost_name(binary_name: &str) -> &str {
 
 /// 最外层类 `outermost` 所在的源文件里声明的全部类。没有源码包时为 `None`。
 #[salsa::tracked]
-fn library_source_file(db: &dyn Db, ws: Workspace, outermost: SmolStr) -> Option<Arc<SourceFile>> {
+fn library_source_file(
+    db: &dyn Db,
+    ws: Workspace,
+    container: Option<u32>,
+    outermost: SmolStr,
+) -> Option<Arc<SourceFile>> {
     let class_path = ws.class_path(db);
     let project = ws.project(db);
-    let container = class_path.container_path(&outermost)?;
+    let container = container
+        .and_then(|idx| class_path.container_path_at(idx as usize))
+        .or_else(|| class_path.container_path(&outermost))?;
     let archive = match project.library_by_jar(container) {
         Some(library) => library.sources.clone()?,
         None => {
@@ -186,8 +193,12 @@ pub fn library_class_source(db: &dyn Db, class: ClassId) -> Option<Arc<LibraryCl
     if data.is_source {
         return None;
     }
+    let container = match crate::index::class_origin(db, class) {
+        Some(crate::index::ClassOrigin::Binary { container }) => Some(container),
+        _ => None,
+    };
     let outermost = SmolStr::new(outermost_name(&data.binary_name));
-    library_source_file(db, workspace(db), outermost)?
+    library_source_file(db, workspace(db), container, outermost)?
         .get(&data.binary_name)
         .cloned()
 }

@@ -52,7 +52,7 @@ fn level_of(db: &dyn Db, file: SourceFile) -> Option<Level> {
             jdk,
             module: None,
         }),
-        FileKind::Library => None,
+        FileKind::Library { .. } => None,
     }
 }
 

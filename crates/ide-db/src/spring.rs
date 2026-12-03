@@ -475,7 +475,7 @@ pub fn property_at(
     };
     let module = match base_db::file_entry(db, file.file_id(db))?.kind {
         base_db::FileKind::Workspace { module, .. } => module,
-        base_db::FileKind::Library => return None,
+        base_db::FileKind::Library { .. } => return None,
     };
     Some((found, module))
 }

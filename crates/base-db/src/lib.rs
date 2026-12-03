@@ -94,7 +94,8 @@ pub enum FileKind {
         root: SourceRootKind,
     },
     /// 依赖库附带的源码（跳转到定义时打开），不参与工作区的类索引。
-    Library,
+    /// `container` 是它对应的类路径容器下标（未知时为 `None`）。
+    Library { container: Option<u32> },
 }
 
 #[derive(Clone, Copy)]

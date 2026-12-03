@@ -580,7 +580,7 @@ impl<'a> Ctx<'a> {
                 .and_then(|file| base_db::file_entry(self.db, file.file_id(self.db)))
                 .and_then(|entry| match entry.kind {
                     FileKind::Workspace { module, .. } => Some(module),
-                    FileKind::Library => None,
+                    FileKind::Library { .. } => None,
                 });
             if let Some(module) = module.and_then(|m| scopes.modules.get(&m)) {
                 defaults = defaults.or(*module);

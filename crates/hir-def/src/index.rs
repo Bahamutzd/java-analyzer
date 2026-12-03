@@ -450,6 +450,16 @@ pub fn class_in_origin(db: &dyn Db, binary_name: &str, origin: ClassOrigin) -> O
 /// 源码文件 `file` 里声明的类 `binary_name` 的 id。
 /// 文件不在工作区类索引里（打开的库源码文件）时是类路径上的那一份（没有时是主副本）。
 pub fn class_in_file(db: &dyn Db, file: SourceFile, binary_name: &str) -> ClassId {
+    if let Some(base_db::FileKind::Library { container }) = workspace(db)
+        .files(db)
+        .get(file.file_id(db))
+        .map(|entry| entry.kind)
+    {
+        return container
+            .and_then(|c| class_in_origin(db, binary_name, ClassOrigin::Binary { container: c }))
+            .or_else(|| binary_class(db, binary_name))
+            .unwrap_or_else(|| ClassId::from_binary_name(db, binary_name));
+    }
     let index = source_class_index(db);
     let primary = || ClassId::from_binary_name(db, binary_name);
     match index.get(binary_name) {
@@ -587,7 +597,7 @@ fn class_data_tracked(db: &dyn Db, _ws: base_db::Workspace, id: ClassId) -> Opti
             let is_library = workspace(db)
                 .files(db)
                 .get(file.file_id(db))
-                .is_some_and(|entry| matches!(entry.kind, base_db::FileKind::Library));
+                .is_some_and(|entry| matches!(entry.kind, base_db::FileKind::Library { .. }));
             if is_library {
                 Some(Arc::new(library_only_class(&data)))
             } else if crate::lombok_expand::needs_expansion(&data) {

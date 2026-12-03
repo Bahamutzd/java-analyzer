@@ -72,7 +72,11 @@ fn outermost_name(binary_name: &str) -> &str {
     }
 }
 
-pub(crate) fn library_class_info(db: &dyn Db, binary_name: &str) -> Option<LibraryClassInfo> {
+pub(crate) fn library_class_info(
+    db: &dyn Db,
+    binary_name: &str,
+    container: Option<u32>,
+) -> Option<LibraryClassInfo> {
     let ws = workspace(db);
     let class_path = ws.class_path(db);
     let project = ws.project(db);
@@ -80,8 +84,11 @@ pub(crate) fn library_class_info(db: &dyn Db, binary_name: &str) -> Option<Libra
     if !class_path.contains(&outermost) {
         return None;
     }
-    let container = class_path
-        .container_path(&outermost)
+    let container_idx = container
+        .filter(|&idx| class_path.containers_of(&outermost).any(|c| c == idx))
+        .or_else(|| class_path.containers_of(&outermost).next());
+    let container = container_idx
+        .and_then(|idx| class_path.container_path_at(idx as usize))
         .map(|p| p.to_path_buf());
     let sources = container.as_deref().and_then(|container| {
         if let Some(library) = project.library_by_jar(container) {
@@ -230,11 +237,14 @@ fn collect_imports(
 struct StubEnv<'a> {
     db: &'a dyn Db,
     class_path: &'a classfile::ClassPath,
+    container: Option<u32>,
 }
 
 impl decompiler::ClassEnv for StubEnv<'_> {
     fn class_bytes(&self, binary_name: &str) -> Option<Vec<u8>> {
-        self.class_path.read_class_bytes(binary_name)
+        self.container
+            .and_then(|c| self.class_path.read_class_bytes_from(c, binary_name))
+            .or_else(|| self.class_path.read_class_bytes(binary_name))
     }
 
     fn class_exists(&self, binary_name: &str) -> bool {
@@ -265,7 +275,7 @@ impl BodyDecompiler<'_> {
         if data.is_source {
             return None;
         }
-        let bytes = self.env.class_path.read_class_bytes(&data.binary_name)?;
+        let bytes = decompiler::ClassEnv::class_bytes(&self.env, &data.binary_name)?;
         let decompiler = decompiler::ClassDecompiler::new(&bytes).ok()?;
         let methods = decompiler.source_methods();
         // 两边的方法列表按同样的规则过滤，逐个核对名字，对不上就整个类不反编译
@@ -460,9 +470,19 @@ fn nested_names(db: &dyn Db, class: ClassId, out: &mut Vec<String>) {
 
 /// 生成一份桩代码（顶层类及其全部嵌套类）：签名来自签名模型；`decompile` 为真时
 /// 方法体从字节码反编译，反编译不了的方法退回空方法体。
-pub(crate) fn class_stub(db: &dyn Db, binary_name: &str, decompile: bool) -> Option<String> {
+pub(crate) fn class_stub(
+    db: &dyn Db,
+    binary_name: &str,
+    container: Option<u32>,
+    decompile: bool,
+) -> Option<String> {
     let outermost = outermost_name(binary_name);
-    let class = hir::binary_class(db, outermost).or_else(|| lookup_class(db, outermost))?;
+    let class = container
+        .and_then(|c| {
+            hir::class_in_origin(db, outermost, hir::ClassOrigin::Binary { container: c })
+        })
+        .or_else(|| hir::binary_class(db, outermost))
+        .or_else(|| lookup_class(db, outermost))?;
     let data = class_data(db, class)?;
     let package = data.package();
     // 签名里的类型按简单名渲染，所以要把别的包里的类 import 进来
@@ -485,6 +505,7 @@ pub(crate) fn class_stub(db: &dyn Db, binary_name: &str, decompile: bool) -> Opt
             env: StubEnv {
                 db,
                 class_path: workspace(db).class_path(db),
+                container,
             },
             names,
         }

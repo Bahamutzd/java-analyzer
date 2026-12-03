@@ -16,10 +16,20 @@ use std::{
 use ide::Analysis;
 use rustc_hash::FxHashMap;
 
+#[derive(PartialEq, Eq, Hash)]
+struct MaterializeKey {
+    outermost: String,
+    container: Option<PathBuf>,
+    decompile: bool,
+}
+
 pub struct LibraryFiles {
     cache_dir: PathBuf,
-    /// (最外层类的二进制名, 是否反编译方法体) → 物化后的路径（`None` 表示确认无法物化）
-    materialized: Mutex<FxHashMap<(String, bool), Option<PathBuf>>>,
+    /// (最外层类的二进制名, 容器路径, 是否反编译方法体) → 物化后的路径（`None` 表示确认无法物化）
+    materialized: Mutex<FxHashMap<MaterializeKey, Option<PathBuf>>>,
+    /// 物化后的源文件路径 → 来源容器路径（jar），供 `file_kind` 在打开文件时关联回容器。
+    /// 磁盘文件对应的来源 jar 不会因工程重新导入而改变，因此 `clear` 不清空它。
+    path_containers: Mutex<FxHashMap<PathBuf, PathBuf>>,
     /// 等着下载源码包的 jar，以及请求过的全部 jar（每个 jar 只请求一次）
     wanted_sources: Mutex<(Vec<PathBuf>, rustc_hash::FxHashSet<PathBuf>)>,
 }
@@ -84,13 +94,19 @@ impl LibraryFiles {
         LibraryFiles {
             cache_dir,
             materialized: Mutex::new(FxHashMap::default()),
+            path_containers: Mutex::new(FxHashMap::default()),
             wanted_sources: Mutex::default(),
         }
     }
 
     /// 类所在的 jar 没有源码包时，记下来等后台下载。
-    pub fn want_sources(&self, analysis: &Analysis, binary_name: &str) -> anyhow::Result<()> {
-        let Some(info) = analysis.library_class_info(binary_name)? else {
+    pub fn want_sources(
+        &self,
+        analysis: &Analysis,
+        binary_name: &str,
+        container: Option<u32>,
+    ) -> anyhow::Result<()> {
+        let Some(info) = analysis.library_class_info(binary_name, container)? else {
             return Ok(());
         };
         let Some(jar) = info
@@ -140,6 +156,15 @@ impl LibraryFiles {
         path.starts_with(&self.cache_dir)
     }
 
+    /// 物化后的库源码文件对应的来源容器路径（jar）。
+    pub fn container_of(&self, path: &Path) -> Option<PathBuf> {
+        self.path_containers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .cloned()
+    }
+
     /// 工程重新导入后类路径可能变了，之前的结论作废。
     pub fn clear(&self) {
         self.materialized
@@ -153,12 +178,17 @@ impl LibraryFiles {
         &self,
         analysis: &Analysis,
         binary_name: &str,
+        container: Option<u32>,
         decompile: bool,
     ) -> anyhow::Result<Option<PathBuf>> {
-        let Some(info) = analysis.library_class_info(binary_name)? else {
+        let Some(info) = analysis.library_class_info(binary_name, container)? else {
             return Ok(None);
         };
-        let key = (info.outermost.clone(), decompile);
+        let key = MaterializeKey {
+            outermost: info.outermost.clone(),
+            container: info.container.clone(),
+            decompile,
+        };
         if let Some(cached) = self
             .materialized
             .lock()
@@ -169,14 +199,16 @@ impl LibraryFiles {
         }
 
         let entry = format!("{}.java", info.outermost);
+        let join_entry = |mut base: PathBuf| {
+            for part in entry.split('/') {
+                base.push(part);
+            }
+            base
+        };
         let mut result = None;
 
         if let Some(sources) = &info.sources {
-            let target = self
-                .cache_dir
-                .join("src")
-                .join(fingerprint(sources))
-                .join(&entry);
+            let target = join_entry(self.cache_dir.join("src").join(fingerprint(sources)));
             if target.is_file() {
                 result = Some(target);
             } else if let Some(text) = read_source_entry(sources, &entry) {
@@ -186,21 +218,27 @@ impl LibraryFiles {
             }
         }
         if result.is_none() {
-            let container = info.container.as_deref().unwrap_or(Path::new("unknown"));
-            let target = self
-                .cache_dir
-                .join("stubs")
-                .join(stub_fingerprint(container, decompile))
-                .join(&entry);
+            let jar = info.container.as_deref().unwrap_or(Path::new("unknown"));
+            let target = join_entry(
+                self.cache_dir
+                    .join("stubs")
+                    .join(stub_fingerprint(jar, decompile)),
+            );
             if target.is_file() {
                 result = Some(target);
-            } else if let Some(text) = analysis.class_stub(binary_name, decompile)? {
+            } else if let Some(text) = analysis.class_stub(binary_name, container, decompile)? {
                 if write_file(&target, &text) {
                     result = Some(target);
                 }
             }
         }
 
+        if let (Some(path), Some(jar)) = (&result, &info.container) {
+            self.path_containers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path.clone(), jar.clone());
+        }
         self.materialized
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -58,7 +58,7 @@ impl Drop for Loaded {
 /// 场景文件交给分析器时的种类。`modules`：场景按工程装时各模块的名字（不按工程装时为 `None`）。
 fn scenario_file_kind(file: &ScenarioFile, modules: Option<&[String]>) -> FileKind {
     if file.library {
-        return FileKind::Library;
+        return FileKind::Library { container: None };
     }
     let module = modules.and_then(|names| match file.module.as_deref() {
         None => Some(ModuleId(0)),
@@ -313,7 +313,7 @@ impl Env {
                 // 资源文件和源码一样按 `module:` 归属模块
                 let module = match scenario_file_kind(file, Some(&module_names)) {
                     FileKind::Workspace { module, .. } => module,
-                    FileKind::Library => None,
+                    FileKind::Library { .. } => None,
                 };
                 resources.push(base_db::ResourceFile {
                     file_id: FileId(idx as u32),
@@ -425,7 +425,7 @@ fn describe_target(scenario: &Scenario, target: &NavigationTarget) -> String {
                 target.name
             )
         }
-        NavFile::Library { class, member } => match member {
+        NavFile::Library { class, member, .. } => match member {
             Some(member) => format!("lib {}#{}", class.replace(['/', '$'], "."), member.name),
             None => format!("lib {}", class.replace(['/', '$'], ".")),
         },
@@ -567,7 +567,7 @@ impl Checker<'_> {
             Some(FileChange::at_path(
                 "/Stub.java",
                 Arc::from(stub),
-                FileKind::Library,
+                FileKind::Library { container: None },
             )),
         ));
         let mut host = AnalysisHost::new();
@@ -694,6 +694,7 @@ impl Checker<'_> {
                             NavFile::Library {
                                 class: found_class,
                                 member: found_member,
+                                ..
                             } => {
                                 found_class.replace(['/', '$'], ".") == *class
                                     && member.as_ref().is_none_or(|m| {
@@ -1100,7 +1101,7 @@ impl Checker<'_> {
                 let binary_name = class.replace('.', "/");
                 let stub = self
                     .analysis
-                    .class_stub(&binary_name, true)
+                    .class_stub(&binary_name, None, true)
                     .map_err(|_| CANCELLED)?
                     .ok_or_else(|| format!("没有为 {class} 生成桩"))?;
                 let parse = syntax::ast::CompilationUnit::parse(&stub);
@@ -1178,7 +1179,7 @@ impl Checker<'_> {
                     let binary = class.replace('.', "/");
                     found.iter().any(|target| {
                         target.name.as_str() == name.as_str()
-                            && matches!(&target.file, NavFile::Library { class, member: None } if class.as_str() == binary)
+                            && matches!(&target.file, NavFile::Library { class, member: None, .. } if class.as_str() == binary)
                     })
                 } else {
                     let marker = self.marker(at)?;

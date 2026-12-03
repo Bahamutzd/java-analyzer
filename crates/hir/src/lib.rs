@@ -11,7 +11,7 @@ pub use base_db::{Db, FileId, SourceFile};
 pub use hir_def::{
     all_supers, binary_class, binary_module_annotations, binary_null_annotations,
     binary_package_annotations, class_at_decl, class_by_key, class_copies, class_data,
-    class_decl_file, class_header, class_in_file, class_origin, class_source_file,
+    class_decl_file, class_header, class_in_file, class_in_origin, class_origin, class_source_file,
     constructor_indices, decl_header, direct_supers, field_named, file_scope, is_compact_source,
     is_preferred_from, is_subclass_of, is_visible_from, item_tree, library_class_source,
     library_method_source, local_class_owner, lookup_class, lookup_class_from, lower_param_type,

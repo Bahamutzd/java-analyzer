@@ -27,6 +27,9 @@ pub enum NavFile {
     /// [`crate::locate_in_library_source`] 定位
     Library {
         class: SmolStr,
+        /// 类所在的类路径容器下标（来自 `ClassOrigin::Binary`）；
+        /// `None` 表示按全局顺序取第一个包含该类的容器。
+        container: Option<u32>,
         member: Option<LibraryMember>,
     },
 }
@@ -204,10 +207,15 @@ pub(crate) fn to_nav(db: &dyn Db, def: &Definition) -> Option<NavigationTarget> 
         ));
     }
 
+    let container = match hir::class_origin(db, class) {
+        Some(hir::ClassOrigin::Binary { container }) => Some(container),
+        _ => None,
+    };
     let empty = TextRange::empty(TextSize::from(0));
     Some(target(
         NavFile::Library {
             class: class.binary_name(db),
+            container,
             member,
         },
         empty,

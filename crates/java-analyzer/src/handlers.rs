@@ -204,8 +204,12 @@ fn goto_response(
     // 跳进了没有源码的库类：后台去下载它的 sources jar
     if snap.config.user.download_sources.unwrap_or(true) {
         for target in &targets {
-            if let ide::NavFile::Library { class, .. } = &target.file {
-                snap.libraries.want_sources(&snap.analysis, class)?;
+            if let ide::NavFile::Library {
+                class, container, ..
+            } = &target.file
+            {
+                snap.libraries
+                    .want_sources(&snap.analysis, class, *container)?;
             }
         }
     }
@@ -1396,12 +1400,14 @@ pub fn class_file(
     let materialized = snap.libraries.materialize(
         &snap.analysis,
         &binary_name,
+        None,
         snap.config.user.decompiler.unwrap_or(true),
     )?;
     if let Some(path) = materialized {
         // 没有源码包的库类：和跳转定义一样，后台去下载 sources jar，下载好后就地换掉桩文件
         if snap.config.user.download_sources.unwrap_or(true) {
-            snap.libraries.want_sources(&snap.analysis, &binary_name)?;
+            snap.libraries
+                .want_sources(&snap.analysis, &binary_name, None)?;
         }
         return Ok(Some(lsp_ext::ClassFileResult {
             uri: proto::path_to_url(&path)?,

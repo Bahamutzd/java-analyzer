@@ -161,6 +161,7 @@ pub struct GlobalState {
     /// 工作区根目录；可以有多个（多根工作区）
     roots: Vec<PathBuf>,
     project: Arc<ProjectGraph>,
+    class_path: Arc<ClassPath>,
     /// 各源码根的源文件编码：从磁盘读没在编辑器里打开的源文件时用
     source_encodings: vfs::SourceEncodings,
     build_files: Vec<PathBuf>,
@@ -202,6 +203,7 @@ impl GlobalState {
             signatures: Arc::default(),
             roots,
             project: Arc::new(ProjectGraph::default()),
+            class_path: Arc::new(ClassPath::default()),
             source_encodings: vfs::SourceEncodings::default(),
             build_files: Vec::new(),
             open_files: FxHashMap::default(),
@@ -819,7 +821,11 @@ impl GlobalState {
 
     fn file_kind(&self, path: &Path) -> FileKind {
         if self.libraries.is_library_path(path) {
-            return FileKind::Library;
+            let container = self
+                .libraries
+                .container_of(path)
+                .and_then(|jar| self.class_path.container_index(&jar));
+            return FileKind::Library { container };
         }
         match self.project.source_root_of(path) {
             Some((module, root)) => FileKind::Workspace {
@@ -1143,6 +1149,7 @@ impl GlobalState {
         );
         self.source_encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings());
         self.project = Arc::new(project.graph);
+        self.class_path = Arc::new(class_path);
         self.build_files = project.build_files;
         self.libraries.clear();
 
@@ -1162,7 +1169,7 @@ impl GlobalState {
             opened,
             kinds,
             project: Some(self.project.clone()),
-            class_path: Some(Arc::new(class_path)),
+            class_path: Some(self.class_path.clone()),
             // 模块编号可能变了：资源文件总是整体重建
             resources: Some(self.all_resources()),
         };

@@ -143,7 +143,7 @@ fn search_scope(db: &dyn Db, def: &Definition) -> Vec<(FileId, SourceFile)> {
             if is_library {
                 let mut library: Vec<(FileId, SourceFile)> = files
                     .iter()
-                    .filter(|(_, entry)| matches!(entry.kind, FileKind::Library))
+                    .filter(|(_, entry)| matches!(entry.kind, FileKind::Library { .. }))
                     .map(|(id, entry)| (id, entry.source))
                     .collect();
                 library.sort_by_key(|(id, _)| *id);

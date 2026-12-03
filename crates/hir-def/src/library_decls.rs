@@ -17,20 +17,41 @@ use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
 use crate::{
-    data::{ClassData, FieldData, MethodData, Modifiers, TypeRef},
-    index::item_tree,
+    data::{ClassData, CopyOrigin, FieldData, MethodData, Modifiers, TypeRef},
+    index::{item_tree, source_class_index},
     ClassId,
 };
 
 /// 打开的库源码文件里的具名类。
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LibrarySourceIndex {
-    classes: FxHashMap<SmolStr, (SourceFile, u32)>,
+    /// `(二进制名, 来源容器下标)` → `(文件, ItemTree::classes 的下标)`。
+    /// `None` 容器表示宿主未记录来源，兜底匹配主二进制副本。
+    by_container: FxHashMap<(SmolStr, Option<u32>), (SourceFile, u32)>,
+    /// 按二进制名找到的任意一份打开的库源码（用于只出现在库源码、不在 class 文件里的类）。
+    by_name: FxHashMap<SmolStr, (SourceFile, u32)>,
 }
 
 impl LibrarySourceIndex {
     pub fn get(&self, binary_name: &str) -> Option<(SourceFile, u32)> {
-        self.classes.get(binary_name).copied()
+        self.by_name.get(binary_name).copied()
+    }
+
+    pub fn get_in_container(
+        &self,
+        binary_name: &str,
+        container: u32,
+        is_primary_binary: bool,
+    ) -> Option<(SourceFile, u32)> {
+        let name = SmolStr::new(binary_name);
+        self.by_container
+            .get(&(name.clone(), Some(container)))
+            .copied()
+            .or_else(|| {
+                is_primary_binary
+                    .then(|| self.by_container.get(&(name, None)).copied())
+                    .flatten()
+            })
     }
 }
 
@@ -43,18 +64,25 @@ fn library_source_index_tracked(db: &dyn Db, _ws: base_db::Workspace) -> Arc<Lib
     let mut files: Vec<_> = workspace(db)
         .files(db)
         .iter()
-        .filter(|(_, entry)| matches!(entry.kind, FileKind::Library))
-        .map(|(id, entry)| (id, entry.source))
+        .filter_map(|(id, entry)| match entry.kind {
+            FileKind::Library { container } => Some((id, entry.source, container)),
+            FileKind::Workspace { .. } => None,
+        })
         .collect();
-    files.sort_by_key(|(id, _)| *id);
+    files.sort_by_key(|(id, _, _)| *id);
     let mut index = LibrarySourceIndex::default();
-    for (_, file) in files {
+    for (_, file, container) in files {
         let tree = item_tree(db, file);
         for (idx, class) in tree.classes.iter().enumerate() {
+            let loc = (file, idx as u32);
             index
-                .classes
+                .by_container
+                .entry((class.binary_name.clone(), container))
+                .or_insert(loc);
+            index
+                .by_name
                 .entry(class.binary_name.clone())
-                .or_insert((file, idx as u32));
+                .or_insert(loc);
         }
     }
     Arc::new(index)
@@ -74,7 +102,26 @@ fn open_library_source_tracked(
     _ws: base_db::Workspace,
     class: ClassId,
 ) -> Option<(SourceFile, u32)> {
-    library_source_index(db).get(&class.binary_name(db))
+    let name = class.binary_name(db);
+    let index = library_source_index(db);
+    let class_path = workspace(db).class_path(db);
+    match class.copy_origin(db) {
+        Some(CopyOrigin::Source(_)) => None,
+        Some(CopyOrigin::Container(container)) => {
+            let is_primary_binary = class_path.containers_of(&name).next() == Some(container);
+            index.get_in_container(&name, container, is_primary_binary)
+        }
+        None => {
+            if source_class_index(db).get(&name).is_some() {
+                return None;
+            }
+            match class_path.containers_of(&name).next() {
+                Some(container) => index.get_in_container(&name, container, true),
+                // 只出现在打开的库源码文件里的类（不在类路径中）
+                None => index.get(&name),
+            }
+        }
+    }
 }
 
 /// 类型在签名比较时的简单形式：只看最后一段名字和数组维数，类型实参忽略。

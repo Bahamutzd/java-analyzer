@@ -1619,3 +1619,284 @@ fn opening_an_unmodified_file_publishes_its_diagnostics() {
     );
     client.shutdown();
 }
+
+/// 带一个 `public static` 方法的最小 class 文件（`descriptor` 如 `"()I"`、`"()J"`）。
+fn class_bytes_with_static_method(name: &str, method_name: &str, descriptor: &str) -> Vec<u8> {
+    fn utf8(bytes: &mut Vec<u8>, text: &str) {
+        bytes.push(1);
+        bytes.extend((text.len() as u16).to_be_bytes());
+        bytes.extend(text.as_bytes());
+    }
+    let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+    // 6 entries => constant_pool_count = 7
+    bytes.extend(7u16.to_be_bytes());
+    utf8(&mut bytes, name); // #1
+    bytes.push(7);
+    bytes.extend(1u16.to_be_bytes()); // #2 this_class
+    utf8(&mut bytes, "java/lang/Object"); // #3
+    bytes.push(7);
+    bytes.extend(3u16.to_be_bytes()); // #4 super_class
+    utf8(&mut bytes, method_name); // #5
+    utf8(&mut bytes, descriptor); // #6
+    bytes.extend(0x0021u16.to_be_bytes()); // ACC_PUBLIC | ACC_SUPER
+    bytes.extend(2u16.to_be_bytes()); // this_class
+    bytes.extend(4u16.to_be_bytes()); // super_class
+    bytes.extend(0u16.to_be_bytes()); // interfaces_count
+    bytes.extend(0u16.to_be_bytes()); // fields_count
+    bytes.extend(1u16.to_be_bytes()); // methods_count
+    bytes.extend(0x0009u16.to_be_bytes()); // ACC_PUBLIC | ACC_STATIC
+    bytes.extend(5u16.to_be_bytes()); // name_index
+    bytes.extend(6u16.to_be_bytes()); // descriptor_index
+    bytes.extend(0u16.to_be_bytes()); // method attributes_count
+    bytes.extend(0u16.to_be_bytes()); // class attributes_count
+    bytes
+}
+
+#[test]
+fn goto_definition_opens_selected_jar_sources_when_two_jars_define_same_class() {
+    let config = "\
+[[module]]
+name = \"aaa\"
+root = \"aaa\"
+sources = [\"src\"]
+classpath = [\"../lib/provider-1.jar\"]
+
+[[module]]
+name = \"app\"
+root = \"app\"
+sources = [\"src\"]
+classpath = [\"../lib/external-1.jar\"]
+";
+    let use_a = "package use;\nimport api.Same;\nclass UseA { int read() { return Same.id(); } }\n";
+    let use_b =
+        "package use;\nimport api.Same;\nclass UseB { long read() { return Same.id(); } }\n";
+    let provider_src = "package api;\npublic class Same {\n    /** provider doc */\n    public static int id() { return 1; }\n    public static int onlyProvider() { return 2; }\n}\n";
+    let external_src = "package api;\npublic class Same {\n    /** external doc */\n    public static long id() { return 2L; }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("aaa/src/use/UseA.java", use_a),
+        ("app/src/use/UseB.java", use_b),
+    ]);
+    write_jar(
+        &project.path("lib/provider-1.jar"),
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &project.path("lib/provider-1-sources.jar"),
+        &[("api/Same.java", provider_src.as_bytes().to_vec())],
+    );
+    write_jar(
+        &project.path("lib/external-1.jar"),
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()J"),
+        )],
+    );
+    write_jar(
+        &project.path("lib/external-1-sources.jar"),
+        &[("api/Same.java", external_src.as_bytes().to_vec())],
+    );
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    let url_a = project.url("aaa/src/use/UseA.java");
+    let url_b = project.url("app/src/use/UseB.java");
+    client.open(&url_a, use_a);
+    client.open(&url_b, use_b);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+
+    let def_uri = |client: &mut Client, url: &Url, text: &str, needle: &str| -> Url {
+        let pos = position_of(text, needle, 0, 0);
+        let resp = client.request_raw(
+            "textDocument/definition",
+            json!({ "textDocument": { "uri": url }, "position": pos }),
+        );
+        let item = resp
+            .as_array()
+            .and_then(|a| a.first())
+            .unwrap_or_else(|| panic!("expected definition for `{needle}`: {resp}"));
+        let raw = item["targetUri"]
+            .as_str()
+            .or_else(|| item["uri"].as_str())
+            .unwrap_or_else(|| panic!("missing uri in {item}"));
+        Url::parse(raw).unwrap()
+    };
+
+    let hover_value = |client: &mut Client, url: &Url, text: &str, needle: &str| -> String {
+        let pos = position_of(text, needle, 0, 0);
+        let resp = client.request_raw(
+            "textDocument/hover",
+            json!({ "textDocument": { "uri": url }, "position": pos }),
+        );
+        resp["contents"]["value"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected hover for `{needle}`: {resp}"))
+            .to_owned()
+    };
+
+    // 打开库源码之前，悬停就已经读取各自 sources jar 的 Javadoc
+    let hover_b = hover_value(&mut client, &url_b, use_b, "id()");
+    assert!(
+        hover_b.contains("long id()") && hover_b.contains("external doc"),
+        "expected external signature & Javadoc, got:\n{hover_b}"
+    );
+    let hover_a = hover_value(&mut client, &url_a, use_a, "id()");
+    assert!(
+        hover_a.contains("int id()") && hover_a.contains("provider doc"),
+        "expected provider signature & Javadoc, got:\n{hover_a}"
+    );
+
+    // 先打开 provider 的源码：不应劫持 app 里的跳转，也不应把 onlyProvider 泄漏给 app
+    let prov_call = def_uri(&mut client, &url_a, use_a, "id()");
+    let prov_text = std::fs::read_to_string(prov_call.to_file_path().unwrap()).unwrap();
+    assert!(
+        prov_text.contains("public static int id()"),
+        "expected provider sources, got:\n{prov_text}"
+    );
+    client.open(&prov_call, &prov_text);
+
+    // app 里的 import、类型、方法调用都应该跳到 external 的 Same.java
+    let ext_import = def_uri(&mut client, &url_b, use_b, "Same;");
+    let ext_type = def_uri(&mut client, &url_b, use_b, "Same.id");
+    let ext_call = def_uri(&mut client, &url_b, use_b, "id()");
+    assert_eq!(ext_import, ext_type);
+    assert_eq!(ext_type, ext_call);
+    let ext_text = std::fs::read_to_string(ext_call.to_file_path().unwrap()).unwrap();
+    assert!(
+        ext_text.contains("public static long id()"),
+        "expected external sources, got:\n{ext_text}"
+    );
+    assert_ne!(prov_call, ext_call);
+
+    // 两份物化的源码都在编辑器里打开后，两个模块的跳转和各自的悬停互不干扰
+    client.open(&ext_call, &ext_text);
+
+    assert_eq!(def_uri(&mut client, &url_a, use_a, "id()"), prov_call);
+    assert_eq!(def_uri(&mut client, &url_b, use_b, "id()"), ext_call);
+
+    assert!(
+        hover_value(&mut client, &prov_call, &prov_text, "id()").contains("int id()"),
+        "provider source hover should show int id()"
+    );
+    assert!(
+        hover_value(&mut client, &ext_call, &ext_text, "id()").contains("long id()"),
+        "external source hover should show long id()"
+    );
+
+    // provider 源码里独有的 onlyProvider() 不应泄漏到 app 里的 Same
+    let use_b_bad = "package use;\nimport api.Same;\nclass UseB { int read() { return Same.onlyProvider(); } }\n";
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": url_b, "version": 2 },
+            "contentChanges": [{ "text": use_b_bad }],
+        }),
+    );
+    let diag = client.request_raw(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": url_b } }),
+    );
+    assert!(
+        diag["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|d| d["code"] == "unresolved-method")),
+        "provider-only method leaked into external copy: {diag}"
+    );
+
+    client.shutdown();
+}
+
+#[test]
+fn goto_definition_generates_selected_jar_stub_when_two_jars_have_no_sources() {
+    let config = "\
+[[module]]
+name = \"aaa\"
+root = \"aaa\"
+sources = [\"src\"]
+classpath = [\"../lib/provider-1.jar\"]
+
+[[module]]
+name = \"app\"
+root = \"app\"
+sources = [\"src\"]
+classpath = [\"../lib/external-1.jar\"]
+";
+    let use_a = "package use;\nimport api.Same;\nclass UseA { int read() { return Same.id(); } }\n";
+    let use_b =
+        "package use;\nimport api.Same;\nclass UseB { long read() { return Same.id(); } }\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("aaa/src/use/UseA.java", use_a),
+        ("app/src/use/UseB.java", use_b),
+    ]);
+    write_jar(
+        &project.path("lib/provider-1.jar"),
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &project.path("lib/external-1.jar"),
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()J"),
+        )],
+    );
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "workspace": { "semanticTokens": { "refreshSupport": true } } }),
+        json!({ "downloadSources": false }),
+    );
+    let url_a = project.url("aaa/src/use/UseA.java");
+    let url_b = project.url("app/src/use/UseB.java");
+    client.open(&url_a, use_a);
+    client.open(&url_b, use_b);
+    client.wait_server_request("workspace/semanticTokens/refresh");
+
+    let def_uri = |client: &mut Client, url: &Url, text: &str, needle: &str| -> Url {
+        let pos = position_of(text, needle, 0, 0);
+        let resp = client.request_raw(
+            "textDocument/definition",
+            json!({ "textDocument": { "uri": url }, "position": pos }),
+        );
+        let item = resp
+            .as_array()
+            .and_then(|a| a.first())
+            .unwrap_or_else(|| panic!("expected definition for `{needle}`: {resp}"));
+        let raw = item["targetUri"]
+            .as_str()
+            .or_else(|| item["uri"].as_str())
+            .unwrap_or_else(|| panic!("missing uri in {item}"));
+        Url::parse(raw).unwrap()
+    };
+
+    let ext_stub = def_uri(&mut client, &url_b, use_b, "id()");
+    let ext_text = std::fs::read_to_string(ext_stub.to_file_path().unwrap()).unwrap();
+    assert!(
+        ext_text.contains("long id()"),
+        "expected external stub with long id(), got:\n{ext_text}"
+    );
+
+    let prov_stub = def_uri(&mut client, &url_a, use_a, "id()");
+    let prov_text = std::fs::read_to_string(prov_stub.to_file_path().unwrap()).unwrap();
+    assert!(
+        prov_text.contains("int id()"),
+        "expected provider stub with int id(), got:\n{prov_text}"
+    );
+    assert_ne!(prov_stub, ext_stub);
+
+    client.open(&prov_stub, &prov_text);
+    client.open(&ext_stub, &ext_text);
+    assert_eq!(def_uri(&mut client, &url_a, use_a, "id()"), prov_stub);
+    assert_eq!(def_uri(&mut client, &url_b, use_b, "id()"), ext_stub);
+
+    client.shutdown();
+}
