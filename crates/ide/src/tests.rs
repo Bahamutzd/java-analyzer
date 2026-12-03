@@ -1176,6 +1176,25 @@ fn assist_add_import_for_unresolved_type() {
     );
 }
 
+/// 依赖里有一大堆同名的嵌套类（Bean Validation 每个约束注解都有个嵌套的 `List`）时，
+/// `java.util.List` 仍然在导入建议里，并且排在最前。
+#[test]
+fn assist_add_import_keeps_jdk_class_among_many_same_named_classes() {
+    let mut text = String::new();
+    for i in 0..80 {
+        text.push_str(&format!(
+            "//- /v/C{i}.java\npackage v;\npublic @interface C{i} {{ @interface List {{ C{i}[] value(); }} }}\n"
+        ));
+    }
+    text.push_str("//- /app/Main.java\npackage app;\n\nclass Main {\n    Li$0st<String> xs;\n}\n");
+    let fx = fixture(&text);
+    let text = assist(&fx, "add_import").expect("应当提供导入");
+    assert!(
+        text.starts_with("package app;\n\nimport java.util.List;\n"),
+        "{text}"
+    );
+}
+
 #[test]
 fn assist_organize_imports() {
     let fx = fixture(

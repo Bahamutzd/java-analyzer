@@ -63,6 +63,28 @@ impl<T> NameIndex<T> {
         &self.entries
     }
 
+    fn key(&self, i: usize) -> &[u8] {
+        &self.lowercased[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+
+    /// 名字恰好是 `name`（区分大小写）的全部条目，按索引里的顺序。不像 [`Self::search`] 那样截断。
+    pub fn exact<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'a SmolStr, &'a T)> + 'a {
+        let lower = name.to_lowercase();
+        let (mut lo, mut hi) = (0, self.entries.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.key(mid) < lower.as_bytes() {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo..self.entries.len())
+            .take_while(move |&i| self.key(i) == lower.as_bytes())
+            .map(|i| (&self.entries[i].0, &self.entries[i].1))
+            .filter(move |(found, _)| found.as_str() == name)
+    }
+
     /// 模糊检索，按分数从高到低返回至多 `limit` 条。
     ///
     /// 候选是小写名字按顺序包含查询的各个字节（子序列）的条目。这里顺序扫描：子序列查询
@@ -75,8 +97,7 @@ impl<T> NameIndex<T> {
         let lower = query.to_lowercase().into_bytes();
         let mut res = Vec::new();
         for (i, (name, item)) in self.entries.iter().enumerate() {
-            let key = &self.lowercased[self.offsets[i] as usize..self.offsets[i + 1] as usize];
-            if !contains_in_order(key, &lower) {
+            if !contains_in_order(self.key(i), &lower) {
                 continue;
             }
             if let Some(score) = fuzzy_score(query, name) {
@@ -132,6 +153,11 @@ impl std::fmt::Debug for SymbolIndex {
 impl SymbolIndex {
     pub fn search(&self, query: &str, limit: usize) -> Vec<(i32, &SmolStr, &SymbolEntry)> {
         self.index.search(query, limit)
+    }
+
+    /// 名字恰好是 `name` 的全部条目（不截断）。
+    pub fn exact<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a SymbolEntry> + 'a {
+        self.index.exact(name).map(|(_, entry)| entry)
     }
 
     pub fn len(&self) -> usize {
@@ -281,6 +307,15 @@ impl SourceIndex {
             .collect()
     }
 
+    /// 名字恰好是 `name` 的全部条目（不截断），按文件号顺序。
+    pub fn exact(&self, name: &str) -> Vec<SymbolEntry> {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.index.exact(name))
+            .map(|(_, (entry, file))| self.fix(entry, *file))
+            .collect()
+    }
+
     /// 重复声明的类：条目里记的是主副本，换成这个文件里的那一份。
     fn fix(&self, entry: &SymbolEntry, file: SourceFile) -> SymbolEntry {
         let mut entry = entry.clone();
@@ -386,14 +421,39 @@ pub fn source_type_index(db: &dyn Db) -> SourceIndex {
     chunked(db, type_chunk)
 }
 
-/// 依赖库和 JDK 里的公开类（不含匿名类、局部类）。
+/// 同名的类谁排在前面（小的在前）：顶层类先于嵌套类，`java.lang` / `java.util` 最先，
+/// 其次是别的 `java.*` / `javax.*`，JDK 内部包（`com.sun.*`、`sun.*`、`jdk.*`）最后。
+/// 模糊检索截断时同分的条目按这个顺序保留：依赖里成堆的嵌套 `List` 注解（Bean Validation
+/// 每个约束都有一个）不会把 `java.util.List` 挤掉。
+fn binary_preference(binary_name: &str) -> (bool, u8) {
+    let rank = if binary_name.starts_with("java/lang/") || binary_name.starts_with("java/util/") {
+        0
+    } else if binary_name.starts_with("java/") || binary_name.starts_with("javax/") {
+        1
+    } else if ["com/sun/", "sun/", "jdk/"]
+        .iter()
+        .any(|prefix| binary_name.starts_with(prefix))
+    {
+        3
+    } else {
+        2
+    };
+    (binary_name.contains('$'), rank)
+}
+
+/// 依赖库和 JDK 里的公开类（不含匿名类、局部类）。同名的类按 [`binary_preference`] 排序。
 #[salsa::tracked]
 pub fn binary_class_index(db: &dyn Db) -> Arc<SymbolIndex> {
     let class_path = workspace(db).class_path(db);
-    let items = class_path
+    let mut summaries: Vec<_> = class_path
         .summaries()
         .iter()
         .filter(|s| s.is_public() && !s.is_anonymous_or_local())
+        .collect();
+    // 稳定排序：同一档里保持类路径顺序；`NameIndex::build` 按名字排序也是稳定的
+    summaries.sort_by_cached_key(|s| binary_preference(&s.name));
+    let items = summaries
+        .into_iter()
         .map(|summary| {
             let kind = if summary.access & access::ANNOTATION != 0 {
                 SymbolKind::Annotation
@@ -487,6 +547,45 @@ mod tests {
             .collect();
         assert_eq!(hits, vec![1, 3]);
         assert!(index.search("", 10).is_empty());
+    }
+
+    #[test]
+    fn name_index_exact_returns_every_same_named_entry() {
+        let mut items: Vec<(SmolStr, i32)> = (0..100).map(|i| (SmolStr::new("List"), i)).collect();
+        items.push((SmolStr::new("list"), 100));
+        items.push((SmolStr::new("Lis"), 101));
+        items.push((SmolStr::new("Lista"), 102));
+        let index = NameIndex::build(items);
+        let hits: Vec<i32> = index.exact("List").map(|(_, v)| *v).collect();
+        assert_eq!(hits, (0..100).collect::<Vec<_>>());
+        assert_eq!(
+            index.exact("list").map(|(_, v)| *v).collect::<Vec<_>>(),
+            [100]
+        );
+        assert_eq!(index.exact("Missing").count(), 0);
+        assert_eq!(index.exact("").count(), 0);
+    }
+
+    #[test]
+    fn binary_preference_puts_top_level_jdk_classes_first() {
+        let mut names = vec![
+            "javax/validation/constraints/NotNull$List",
+            "jdk/internal/List",
+            "com/acme/List",
+            "java/awt/List",
+            "java/util/List",
+        ];
+        names.sort_by_key(|name| binary_preference(name));
+        assert_eq!(
+            names,
+            [
+                "java/util/List",
+                "java/awt/List",
+                "com/acme/List",
+                "jdk/internal/List",
+                "javax/validation/constraints/NotNull$List",
+            ]
+        );
     }
 
     /// 原来的实现：在 FST 上走子序列自动机。留作对照。

@@ -254,17 +254,13 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
     let source = source_type_index(ctx.db);
     let binary = binary_class_index(ctx.db);
+    // 按名字精确查全部同名类：模糊检索会截断，同名的嵌套类一多（Bean Validation 每个约束注解
+    // 都有个嵌套的 `List`）就把 `java.util.List` 挤掉了
     let mut candidates: Vec<String> = source
-        .search(&name, 64)
+        .exact(&name)
         .into_iter()
-        .chain(
-            binary
-                .search(&name, 64)
-                .into_iter()
-                .map(|(score, found, entry)| (score, found, entry.clone())),
-        )
-        .filter(|(_, found, _)| **found == name)
-        .filter_map(|(_, _, entry)| match &entry.def {
+        .chain(binary.exact(&name).cloned())
+        .filter_map(|entry| match &entry.def {
             // 只提供这个文件看得到的类（所在模块不依赖的模块和库里的不算）
             Definition::Class(class)
                 if hir::lookup_class_from(ctx.db, Some(ctx.file), &class.binary_name(ctx.db))
