@@ -906,13 +906,26 @@ struct Resolver {
 }
 
 impl Resolver {
-    /// 依赖声明里的版本。区间（`[1.0,2.0)`）和 Maven 一样取落在区间里的最高版本，候选只看本地仓库里的
-    /// 版本目录（不读 `maven-metadata*.xml`）：优先取目录里有依赖要用的文件 `{artifact}-{v}{suffix}`
-    /// （见 `artifact_suffix`）的最高版本，避免离线或远程仓库不可达时因别的工程留下的纯 pom 目录顶掉已有构件；
-    /// 区间里没有任何版本有构件文件时，退而取有 `.pom` 的最高版本（展开已安装的传递依赖并按缺件
-    /// 交给 Maven 补下载）；只有 `*.lastUpdated` 的目录不算候选；一个都没有时原样返回区间，
-    /// 交给 Maven 自己按区间下载。软性版本（`1.0`）原样返回。
+    /// 依赖声明里的版本。区间（`[1.0,2.0)`）和 Maven 一样取落在区间里的最高版本；元版本 `RELEASE`
+    /// 取最高的正式版，`LATEST` 取最高的版本（含 SNAPSHOT）。候选的取法见 `highest_installed`；
+    /// 一个都没有时原样返回区间或元版本，交给 Maven 自己下载。软性版本（`1.0`）原样返回。
     fn resolve_version(&self, group: &str, artifact: &str, spec: &str, suffix: &str) -> String {
+        if let "RELEASE" | "LATEST" = spec {
+            let coord = Coord {
+                group: group.to_owned(),
+                artifact: artifact.to_owned(),
+            };
+            // reactor 里的模块不看本地仓库，版本号也用不上
+            if self.reactor.contains_key(&coord) {
+                return spec.to_owned();
+            }
+            let snapshots = spec == "LATEST";
+            return self
+                .highest_installed(group, artifact, suffix, |v| {
+                    !matches!(v, "RELEASE" | "LATEST") && (snapshots || !v.ends_with("SNAPSHOT"))
+                })
+                .unwrap_or_else(|| spec.to_owned());
+        }
         let Some(ranges) = parse_range(spec) else {
             return spec.to_owned();
         };
@@ -932,25 +945,41 @@ impl Resolver {
                 .and_then(|(lower, upper)| lower.as_ref().or(upper.as_ref()))
                 .map_or_else(|| spec.to_owned(), |(v, _)| v.clone());
         }
+        self.highest_installed(group, artifact, suffix, |v| {
+            ranges.iter().any(|range| in_range(v, range))
+        })
+        .unwrap_or_else(|| spec.to_owned())
+    }
+
+    /// 本地仓库里 `accept` 接受的版本中最高的一个。候选只看本地仓库里的版本目录（不读
+    /// `maven-metadata*.xml`）：优先取目录里有依赖要用的文件 `{artifact}-{v}{suffix}`
+    /// （见 `artifact_suffix`）的最高版本，避免离线或远程仓库不可达时因别的工程留下的纯 pom 目录顶掉已有构件；
+    /// 没有任何版本有构件文件时，退而取有 `.pom` 的最高版本（展开已安装的传递依赖并按缺件
+    /// 交给 Maven 补下载）；只有 `*.lastUpdated` 的目录不算候选。
+    fn highest_installed(
+        &self,
+        group: &str,
+        artifact: &str,
+        suffix: &str,
+        accept: impl Fn(&str) -> bool,
+    ) -> Option<String> {
         let dir = self.repo.join(group.replace('.', "/")).join(artifact);
-        let in_range_versions: Vec<String> = std::fs::read_dir(&dir)
+        let versions: Vec<String> = std::fs::read_dir(&dir)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|v| ranges.iter().any(|range| in_range(v, range)))
+            .filter(|v| accept(v))
             .collect();
         let highest_with = |ext: &str| {
-            in_range_versions
+            versions
                 .iter()
                 .filter(|v| dir.join(v).join(format!("{artifact}-{v}{ext}")).is_file())
                 // `1.0` 和 `1.0.0` 相等时按字符串定下来，不受目录顺序影响
                 .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
                 .cloned()
         };
-        highest_with(suffix)
-            .or_else(|| (suffix != ".pom").then(|| highest_with(".pom")).flatten())
-            .unwrap_or_else(|| spec.to_owned())
+        highest_with(suffix).or_else(|| (suffix != ".pom").then(|| highest_with(".pom")).flatten())
     }
 
     fn artifact_dir(&self, group: &str, artifact: &str, version: &str) -> PathBuf {
@@ -4271,6 +4300,71 @@ The following files have been resolved:\n\
         install_version(&repo, "lib", "2.5", "");
         let (libs, _) = resolve_root(&dir, repo, &lib_dep("[1,2),(2,3)"));
         assert_eq!(libs, ["g:lib:2.5"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 元版本：`RELEASE` 取本地最高的正式版，`LATEST` 也算 SNAPSHOT；和区间一样，只有 pom 的
+    /// 更高版本不算。名字就叫 `RELEASE` 的版本目录不是候选。
+    #[test]
+    fn meta_versions_pick_highest_installed_version() {
+        let dir = temp_dir("meta-version");
+        let repo = dir.join("repo");
+        for v in [
+            "13.0",
+            "24.0.1",
+            "26.1.0",
+            "27.0-SNAPSHOT",
+            "26.2.0",
+            "RELEASE",
+        ] {
+            install_version(&repo, "lib", v, "");
+        }
+        std::fs::remove_file(repo.join("g/lib/26.2.0/lib-26.2.0.jar")).unwrap();
+        let (libs, resolver) = resolve_root(&dir, repo.clone(), &lib_dep("RELEASE"));
+        assert_eq!(libs, ["g:lib:26.1.0"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        let (libs, resolver) = resolve_root(&dir, repo, &lib_dep("LATEST"));
+        assert_eq!(libs, ["g:lib:27.0-SNAPSHOT"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 二进制依赖的 POM 里把传递依赖写成 `RELEASE`（如 `org.jetbrains:annotations:RELEASE`）：
+    /// 本地仓库里有正式版时直接用，不报缺件，不必为它调用 `mvn`。
+    #[test]
+    fn release_meta_version_in_transitive_dependency() {
+        let dir = temp_dir("meta-version-transitive");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "24.0.1", "");
+        install_version(&repo, "lib", "26.1.0", "");
+        install_version(&repo, "mid", "1", &lib_dep("RELEASE"));
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            "<dependencies><dependency><groupId>g</groupId><artifactId>mid</artifactId>\
+             <version>1</version></dependency></dependencies>",
+        );
+        assert_eq!(libs, ["g:mid:1", "g:lib:26.1.0"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 本地仓库里没有任何正式版：`RELEASE` 原样报缺件，交给 Maven 下载。
+    #[test]
+    fn unsatisfied_release_meta_version_stays_missing() {
+        let dir = temp_dir("meta-version-missing");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1.0-SNAPSHOT", "");
+        let (libs, resolver) = resolve_root(&dir, repo, &lib_dep("RELEASE"));
+        assert!(libs.is_empty(), "{libs:?}");
+        let missing: Vec<&str> = resolver
+            .missing
+            .iter()
+            .map(|m| m.version.as_str())
+            .collect();
+        assert_eq!(missing, ["RELEASE"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
