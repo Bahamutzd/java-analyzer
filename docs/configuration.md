@@ -114,9 +114,13 @@ Maven 的 `<activation><jdk>` 按 `JAVA_HOME`（没有设置时按找到的最�
   用 `JA_LOG=project_model=info` 还能看到每次 Maven 导入的模块数、本地仓库、静态解析用时和缺的构件数。
 - **Gradle**：通过 init script 让 `./gradlew`（没有 wrapper 时用 `gradle`）导出各 source set
   的源码目录和编译 classpath，以及工程的 `group` / `name`（每个子工程一个导出任务 `javaAnalyzerModel`，
-  只解析依赖、不编译；Groovy 和 Kotlin DSL 都可以，已在 Gradle 9 上验证）。解析不到的依赖不影响
+  只解析依赖、不编译；Groovy 和 Kotlin DSL 都可以，已在 Gradle 6.9 和 9 上验证）。解析不到的依赖不影响
   其余的 classpath，会被记下来供多根工作区链接。结果按构建文件内容缓存，构建文件不变时
   启动不会运行 Gradle。
+  - 运行 Gradle 的 JDK：wrapper 指定的 Gradle 太旧、跑不了 `JAVA_HOME`（没有设置时是 `PATH` 上的
+    `java`）的版本时（例如 Gradle 6.9 最高只能跑在 Java 15 上），改用找到的 JDK 里它能运行的最高版本，
+    查找位置和[JDK 的选择](#jdk-的选择)相同；工程或用户的 `gradle.properties` 设置了
+    `org.gradle.java.home` 时由 Gradle 自己处理。
   - 组合构建：`includeBuild(...)` 引入的构建里的工程也作为模块导入，按坐标替换的依赖直接指向
     这些模块的源码；被包含构建的构建文件变化同样会触发重新导入。
   - `buildSrc`：作为一个单独的模块导入（带着 Gradle API 等依赖），其中的 Java 代码照常分析；

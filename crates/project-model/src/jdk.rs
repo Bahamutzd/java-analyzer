@@ -129,6 +129,33 @@ pub fn select_jdk(configured: Option<&Path>, wanted: Option<u32>) -> Option<JdkI
     chosen
 }
 
+/// 运行只支持到 Java `max` 的工具（旧版 Gradle）时用的 JDK：默认的 JDK（`JAVA_HOME`，没有设置时
+/// `PATH` 上的 `java` 所在的 JDK）不超过 `max` 时为 `None`，不用换；否则在装着的 JDK 里取不超过 `max`
+/// 的最高版本（完整的 JDK 优先），一个都没有时也为 `None`。认不出默认的 JDK 时不换。
+pub fn jdk_at_most(max: u32) -> Option<JdkInfo> {
+    let default = match std::env::var_os("JAVA_HOME") {
+        Some(home) => inspect(Path::new(&home)),
+        None => path_java_home().and_then(|home| inspect(&home)),
+    }?;
+    if default.version <= max {
+        return None;
+    }
+    candidate_homes()
+        .iter()
+        .filter_map(|home| inspect(home))
+        .filter(|jdk| jdk.version <= max)
+        .max_by_key(|jdk| (jdk.version, has_javac(&jdk.home)))
+}
+
+/// `PATH` 上的 `java` 所在的 JDK 目录（解开符号链接后 `bin/` 的上一级）。
+fn path_java_home() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "java.exe" } else { "java" };
+    let java = std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())?;
+    Some(java.canonicalize().ok()?.parent()?.parent()?.to_path_buf())
+}
+
 /// 在找到的 JDK 里挑一个：有 `wanted` 时取不低于它的最低版本（恰好相等的自然排在最前），
 /// 版本相同时 `JAVA_HOME` 优先、完整的 JDK 优先于 JRE；没有合适的就回到 `JAVA_HOME` →
 /// 最高版本。

@@ -79,8 +79,8 @@ allprojects { p ->
         def projectDir = p.projectDir.absolutePath
         def buildDir = p.layout.buildDirectory.get().asFile.absolutePath
         def buildPath = javaAnalyzerBuildPath(p.gradle)
-        def isBuildSrc = p.gradle.parent != null && p.rootProject.name == 'buildSrc'
-            && p.rootProject.projectDir.name == 'buildSrc'
+        def isBuildSrc = p.gradle.parent != null && p.rootProject.name == 'buildSrc' &&
+            p.rootProject.projectDir.name == 'buildSrc'
         def localName = p.path == ':' ? 'root' : p.path.substring(1).replace(':', '.')
         def fileName = (buildPath.isEmpty() ? '' : '~' + buildPath.join('~') + '~') + localName + '.json'
         def model = p.tasks.register('javaAnalyzerModel') {
@@ -471,10 +471,97 @@ fn run_gradle(root: &Path) -> Result<String, String> {
     } else {
         PathBuf::from("gradle")
     };
-    let result = export(&program, root, &script, &output, &[CONFIGURE_ALL])
-        .or_else(|_| export(&program, root, &script, &output, &[]));
+    let java_home = gradle_java_home(root);
+    let java_home = java_home.as_deref();
+    let result = export(
+        &program,
+        root,
+        &script,
+        &output,
+        java_home,
+        &[CONFIGURE_ALL],
+    )
+    .or_else(|_| export(&program, root, &script, &output, java_home, &[]));
     let _ = std::fs::remove_file(&script);
     result
+}
+
+/// wrapper 指定的 Gradle 版本：`distributionUrl` 里 `gradle-6.9.4-bin.zip` 的 (主, 次) 版本号。
+fn wrapper_gradle_version(root: &Path) -> Option<(u32, u32)> {
+    let text =
+        std::fs::read_to_string(root.join("gradle/wrapper/gradle-wrapper.properties")).ok()?;
+    let url = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("distributionUrl"))?;
+    let name = url.rsplit(['/', '\\']).next()?;
+    let version = name.strip_prefix("gradle-")?.split('-').next()?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+    Some((major, minor))
+}
+
+/// 这个版本的 Gradle 能运行在其上的最高 Java 版本（Gradle 的兼容性表）；`None` 表示表里没有上限
+/// （新版本，或者认不出来）。
+fn max_java_for_gradle(version: (u32, u32)) -> Option<u32> {
+    // (Gradle 版本, 从这个版本起能运行的 Java)
+    const TABLE: &[((u32, u32), u32)] = &[
+        ((4, 3), 9),
+        ((4, 7), 10),
+        ((5, 0), 11),
+        ((5, 4), 12),
+        ((6, 0), 13),
+        ((6, 3), 14),
+        ((6, 7), 15),
+        ((7, 0), 16),
+        ((7, 3), 17),
+        ((7, 5), 18),
+        ((7, 6), 19),
+        ((8, 3), 20),
+        ((8, 5), 21),
+        ((8, 8), 22),
+        ((8, 10), 23),
+        ((8, 14), 24),
+        ((9, 1), 25),
+    ];
+    if version >= TABLE[TABLE.len() - 1].0 {
+        return None;
+    }
+    Some(
+        TABLE
+            .iter()
+            .rev()
+            .find(|(since, _)| version >= *since)
+            .map_or(8, |(_, java)| *java),
+    )
+}
+
+/// 运行 Gradle 用的 `JAVA_HOME`：wrapper 的 Gradle 太旧、跑不了默认的 JDK（`JAVA_HOME` 或 `PATH` 上的
+/// `java`）时，换成装着的、它能运行的最高版本的 JDK；不用换或者找不到时为 `None`。工程或用户的
+/// `gradle.properties` 用 `org.gradle.java.home` 指定了 JDK 时由 Gradle 自己处理。
+fn gradle_java_home(root: &Path) -> Option<PathBuf> {
+    let max = max_java_for_gradle(wrapper_gradle_version(root)?)?;
+    let user_home = std::env::var_os("GRADLE_USER_HOME")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".gradle")));
+    let pinned = [Some(root.to_path_buf()), user_home]
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| std::fs::read_to_string(dir.join("gradle.properties")).ok())
+        .any(|text| {
+            text.lines()
+                .any(|line| line.trim_start().starts_with("org.gradle.java.home"))
+        });
+    if pinned {
+        return None;
+    }
+    let jdk = crate::jdk::jdk_at_most(max)?;
+    tracing::info!(
+        "Gradle 的版本最高只能运行在 Java {max} 上，导入时用 JDK {}: {}",
+        jdk.version,
+        jdk.home.display()
+    );
+    Some(jdk.home)
 }
 
 /// 运行一次导出（等 wrapper 锁时重试），读出模型。
@@ -483,11 +570,12 @@ fn export(
     root: &Path,
     script: &Path,
     output: &Path,
+    java_home: Option<&Path>,
     extra: &[&str],
 ) -> Result<String, String> {
     let mut attempt = 1;
     let result = loop {
-        let result = run_export(program, root, script, output, extra);
+        let result = run_export(program, root, script, output, java_home, extra);
         match &result {
             Ok(out)
                 if !out.status.success()
@@ -556,10 +644,15 @@ fn run_export(
     root: &Path,
     script: &Path,
     output: &Path,
+    java_home: Option<&Path>,
     extra: &[&str],
 ) -> std::io::Result<std::process::Output> {
     let _ = std::fs::remove_dir_all(output);
-    Command::new(program)
+    let mut command = Command::new(program);
+    if let Some(home) = java_home {
+        command.env("JAVA_HOME", home);
+    }
+    command
         .current_dir(root)
         .arg("--init-script")
         .arg(script)
@@ -867,6 +960,58 @@ pub fn import(root: &Path, allow_run: bool) -> Option<GradleImport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gradle 7 以前的 Groovy 2 不接受以二元运算符开头的续行：表达式要在行末断开。
+    #[test]
+    fn init_script_has_no_leading_operator_continuations() {
+        for (i, line) in INIT_SCRIPT.lines().enumerate() {
+            let line = line.trim_start();
+            for op in ["&&", "||", "?:", "+ ", "- ", "* ", "/ ", "== ", "!= "] {
+                assert!(
+                    !line.starts_with(op),
+                    "init script 第 {} 行以 `{op}` 开头: {line}",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gradle_version_limits_the_java_version() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-wrapper-{}", std::process::id()));
+        let props = dir.join("gradle/wrapper/gradle-wrapper.properties");
+        std::fs::create_dir_all(props.parent().unwrap()).unwrap();
+        for (url, version) in [
+            (
+                "https\\://services.gradle.org/distributions/gradle-6.9.4-bin.zip",
+                Some((6, 9)),
+            ),
+            (
+                "https\\://mirrors.example.com/gradle/gradle-8.14.3-all.zip",
+                Some((8, 14)),
+            ),
+            (
+                "https\\://services.gradle.org/distributions/gradle-9.0-milestone-1-bin.zip",
+                Some((9, 0)),
+            ),
+            ("https\\://example.com/custom.zip", None),
+        ] {
+            std::fs::write(
+                &props,
+                format!("distributionBase=GRADLE_USER_HOME\ndistributionUrl={url}\n"),
+            )
+            .unwrap();
+            assert_eq!(wrapper_gradle_version(&dir), version, "{url}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(max_java_for_gradle((4, 0)), Some(8));
+        assert_eq!(max_java_for_gradle((6, 9)), Some(15));
+        assert_eq!(max_java_for_gradle((7, 6)), Some(19));
+        assert_eq!(max_java_for_gradle((8, 14)), Some(24));
+        assert_eq!(max_java_for_gradle((9, 1)), None);
+        assert_eq!(max_java_for_gradle((10, 0)), None);
+    }
 
     #[test]
     fn wrapper_lock_timeout_is_recognised() {
