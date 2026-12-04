@@ -191,6 +191,8 @@ pub struct GlobalState {
     /// 排队下载源码包的 jar；一次只下载一个
     source_downloads: Vec<PathBuf>,
     downloading_sources: bool,
+    /// 客户端用 `java-analyzer/attachSources` 挂上的源码包：jar → 源码包，重新导入工程后再挂上
+    attached_sources: FxHashMap<PathBuf, PathBuf>,
     /// 工程导入期间收到、要等导入完成再处理的请求（结果依赖完整的类路径）
     deferred_requests: Vec<Request>,
 }
@@ -227,6 +229,7 @@ impl GlobalState {
             skeleton_done: Default::default(),
             source_downloads: Vec::new(),
             downloading_sources: false,
+            attached_sources: FxHashMap::default(),
             deferred_requests: Vec::new(),
         }
     }
@@ -468,6 +471,11 @@ impl GlobalState {
             self.answer_project_classpath(request);
             return;
         }
+        // 改工程模型和缓存文件，在主线程上做
+        if request.method == lsp_ext::AttachSources::METHOD {
+            self.answer_attach_sources(request);
+            return;
+        }
         use lsp_types::request as req;
         let mut dispatcher = Dispatcher {
             state: self,
@@ -553,6 +561,36 @@ impl GlobalState {
         let response = match project_classpath::handle(&self.project, request.params) {
             Ok(result) => Response::new_ok(request.id, result),
             Err((code, message)) => Response::new_err(request.id, code as i32, message),
+        };
+        self.respond(response);
+    }
+
+    fn answer_attach_sources(&mut self, request: Request) {
+        let result = (|| -> anyhow::Result<lsp_ext::AttachSourcesResult> {
+            let params: lsp_ext::AttachSourcesParams = serde_json::from_value(request.params)?;
+            let jar = handlers::archive_path(&params.archive)?;
+            let sources = match &params.sources {
+                Some(sources) => Some(handlers::archive_path(sources)?).filter(|p| p.is_file()),
+                None => project_model::local_sources(&jar),
+            };
+            let Some(sources) = sources else {
+                return Ok(lsp_ext::AttachSourcesResult {
+                    attached: false,
+                    sources: None,
+                });
+            };
+            self.attached_sources.insert(jar.clone(), sources.clone());
+            self.use_downloaded_sources(&jar, sources.clone(), true);
+            Ok(lsp_ext::AttachSourcesResult {
+                attached: true,
+                sources: proto::path_to_url(&sources).ok(),
+            })
+        })();
+        let response = match result {
+            Ok(result) => Response::new_ok(request.id, result),
+            Err(err) => {
+                Response::new_err(request.id, ErrorCode::InvalidParams as i32, err.to_string())
+            }
         };
         self.respond(response);
     }
@@ -1134,13 +1172,16 @@ impl GlobalState {
         }
     }
 
-    /// 源码包下载好了：记进工程模型（悬停的文档、参数名随之更新），
-    /// 已经生成的桩文件就地换成源码。
-    fn use_downloaded_sources(&mut self, jar: &Path, sources: PathBuf) {
+    /// 源码包下载好了（或者客户端挂上了源码包）：记进工程模型（悬停的文档、参数名随之更新），
+    /// 已经生成的桩文件就地换成源码。`replace`：已经有源码包时也换成这一个。
+    fn use_downloaded_sources(&mut self, jar: &Path, sources: PathBuf, replace: bool) {
         let mut graph = (*self.project).clone();
         let mut changed = false;
         for library in &mut graph.libraries {
-            if library.jar == jar && library.sources.is_none() {
+            if library.jar == jar
+                && (library.sources.is_none() || replace)
+                && library.sources.as_ref() != Some(&sources)
+            {
                 library.sources = Some(sources.clone());
                 changed = true;
             }
@@ -1155,7 +1196,7 @@ impl GlobalState {
         self.libraries.clear();
         let replaced = self.libraries.replace_stubs(jar, &sources);
         tracing::info!(
-            "已下载 {} 的源码包，替换了 {} 个桩文件",
+            "{} 用上了源码包，替换了 {} 个桩文件",
             jar.display(),
             replaced.len()
         );
@@ -1185,7 +1226,13 @@ impl GlobalState {
             class_path.len(),
         );
         self.source_encodings = vfs::SourceEncodings::new(project.graph.source_root_encodings());
-        self.project = Arc::new(project.graph);
+        let mut graph = project.graph;
+        for library in &mut graph.libraries {
+            if let Some(sources) = self.attached_sources.get(&library.jar) {
+                library.sources = Some(sources.clone());
+            }
+        }
+        self.project = Arc::new(graph);
         self.class_path = Arc::new(class_path);
         self.build_files = project.build_files;
         self.libraries.clear();
@@ -1282,7 +1329,7 @@ impl GlobalState {
             Task::SourcesDownloaded { jar, sources } => {
                 self.downloading_sources = false;
                 if let Some(sources) = sources {
-                    self.use_downloaded_sources(&jar, sources);
+                    self.use_downloaded_sources(&jar, sources, false);
                 }
                 self.download_wanted_sources();
             }

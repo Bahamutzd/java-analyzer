@@ -679,7 +679,7 @@ fn read_model_dir(dir: &Path) -> std::io::Result<String> {
 
 /// Gradle 缓存里与 jar 相邻的 sources jar：
 /// `files-2.1/<group>/<name>/<version>/<hash>/<name>-<version>.jar`，sources 在另一个 hash 目录下。
-fn find_sources_jar(jar: &Path) -> Option<PathBuf> {
+pub(crate) fn find_sources_jar(jar: &Path) -> Option<PathBuf> {
     let stem = jar.file_stem()?.to_string_lossy().into_owned();
     let version_dir = jar.parent()?.parent()?;
     let wanted = format!("{stem}-sources.jar");

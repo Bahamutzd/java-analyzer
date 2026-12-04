@@ -79,6 +79,17 @@ pub fn maven_repository() -> PathBuf {
     crate::maven_settings::local_repository()
 }
 
+/// 本地已有的 `jar` 的源码包，不下载：同一目录下的 `<名字>-sources.jar`（Maven 本地仓库、
+/// 手动放的 jar），或者 Gradle 缓存里放在另一个哈希目录下的同名源码包。
+pub fn local_sources(jar: &Path) -> Option<PathBuf> {
+    let stem = jar.file_stem()?.to_string_lossy();
+    let sibling = jar.with_file_name(format!("{stem}-sources.jar"));
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    crate::gradle::find_sources_jar(jar)
+}
+
 /// 下载 `jar` 对应的 sources jar，返回它的路径。已经下载过（本地仓库里有）时直接返回；
 /// 推不出坐标或者仓库里没有源码包时返回 `None`。
 ///

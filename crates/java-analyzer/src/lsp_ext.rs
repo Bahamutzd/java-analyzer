@@ -63,6 +63,36 @@ pub struct SourceOriginResult {
     pub decompiled: bool,
 }
 
+/// `java-analyzer/attachSources`：给依赖库的 jar 挂上源码包（编辑器里下载了源码、或者用户手动选了
+/// 源码包之后）。已经生成的桩文件就地换成源码，之后的跳转打开源码；挂上的源码包在重新导入工程后保留。
+pub enum AttachSources {}
+
+impl lsp_types::request::Request for AttachSources {
+    type Params = AttachSourcesParams;
+    type Result = AttachSourcesResult;
+    const METHOD: &'static str = "java-analyzer/attachSources";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachSourcesParams {
+    /// 类所在的 jar（路径或 `file:` URI）
+    pub archive: String,
+    /// 源码包（sources jar 或 zip）；不给时在本地找 jar 旁边的 `-sources.jar`（不下载）
+    #[serde(default)]
+    pub sources: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachSourcesResult {
+    /// 找到了源码包并挂上了
+    pub attached: bool,
+    /// 挂上的源码包
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Url>,
+}
+
 /// `java-analyzer/springBeanMarkers`：一个已打开文件里的全部 Spring 注入关系，两个方向一次给出，
 /// 供编辑器画行侧图标（不用每个注入点各发一次 `textDocument/implementation`）。
 pub enum SpringBeanMarkers {}

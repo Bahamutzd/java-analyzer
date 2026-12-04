@@ -1528,7 +1528,7 @@ pub fn class_file(
 }
 
 /// `archive` 参数：文件系统路径或 `file:` URI。
-fn archive_path(archive: &str) -> anyhow::Result<std::path::PathBuf> {
+pub(crate) fn archive_path(archive: &str) -> anyhow::Result<std::path::PathBuf> {
     if archive.starts_with("file:") {
         let url = Url::parse(archive)?;
         return proto::url_to_path(&url);

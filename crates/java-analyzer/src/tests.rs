@@ -117,6 +117,7 @@ impl Client {
             "java-analyzer/projectClasspath",
             "java-analyzer/springBeanMarkers",
             "java-analyzer/sourceOrigin",
+            "java-analyzer/attachSources",
             "java-analyzer/extractInterfaceInfo",
             "java-analyzer/extractInterface",
         ] {
@@ -1952,6 +1953,106 @@ classpath = [\"../lib/external-1.jar\"]
         "provider-only method leaked into external copy: {diag}"
     );
 
+    client.shutdown();
+}
+
+#[test]
+fn attached_sources_replace_stubs() {
+    let config = "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/lib-1.jar\", \"lib/other-1.jar\"]\n";
+    let main = "package app;\nimport api.Same;\nimport api.Other;\nclass Main { int a() { return Same.id(); } int b() { return Other.id(); } }\n";
+    let project = TempProject::new(&[("java-analyzer.toml", config), ("src/app/Main.java", main)]);
+    write_jar(
+        &project.path("lib/lib-1.jar"),
+        &[(
+            "api/Same.class",
+            class_bytes_with_static_method("api/Same", "id", "()I"),
+        )],
+    );
+    write_jar(
+        &project.path("lib/other-1.jar"),
+        &[(
+            "api/Other.class",
+            class_bytes_with_static_method("api/Other", "id", "()I"),
+        )],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    let url = project.url("src/app/Main.java");
+    client.open(&url, main);
+    let definition = |client: &mut Client, needle: &str| -> Url {
+        let pos = position_of(main, needle, 0, 0);
+        for () in polling() {
+            let resp = client.request_raw(
+                "textDocument/definition",
+                json!({ "textDocument": { "uri": url }, "position": pos }),
+            );
+            if let Some(item) = resp.as_array().and_then(|a| a.first()) {
+                let raw = item["targetUri"]
+                    .as_str()
+                    .or_else(|| item["uri"].as_str())
+                    .unwrap();
+                return Url::parse(raw).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("no definition for {needle}");
+    };
+    let read = |url: &Url| std::fs::read_to_string(url.to_file_path().unwrap()).unwrap();
+
+    // 还没有源码包：跳到桩文件；旁边也找不到源码包
+    let stub = definition(&mut client, "Same.id");
+    assert!(!read(&stub).contains("real source"), "{}", read(&stub));
+    let result = client.request_raw(
+        "java-analyzer/attachSources",
+        json!({ "archive": project.url("lib/lib-1.jar") }),
+    );
+    assert_eq!(result["attached"], false, "{result}");
+
+    // 编辑器下载了 jar 旁边的 `-sources.jar`：桩文件就地换成源码，之后的跳转打开源码
+    let source = "package api;\n/** real source */\npublic class Same { public static int id() { return 1; } }\n";
+    write_jar(
+        &project.path("lib/lib-1-sources.jar"),
+        &[("api/Same.java", source.as_bytes().to_vec())],
+    );
+    let result = client.request_raw(
+        "java-analyzer/attachSources",
+        json!({ "archive": project.url("lib/lib-1.jar") }),
+    );
+    assert_eq!(result["attached"], true, "{result}");
+    assert_eq!(
+        result["sources"],
+        json!(project.url("lib/lib-1-sources.jar"))
+    );
+    assert_eq!(read(&stub), source);
+    let opened = definition(&mut client, "Same.id");
+    assert_eq!(read(&opened), source);
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": opened }));
+    assert_eq!(
+        origin["archive"],
+        json!(project.url("lib/lib-1-sources.jar")),
+        "{origin}"
+    );
+
+    // 用户手动选的源码包，名字不必是 `-sources.jar`
+    let other_stub = definition(&mut client, "Other.id");
+    let other = "package api;\n/** chosen */\npublic class Other { public static int id() { return 2; } }\n";
+    write_jar(
+        &project.path("picked/other-src.zip"),
+        &[("api/Other.java", other.as_bytes().to_vec())],
+    );
+    let result = client.request_raw(
+        "java-analyzer/attachSources",
+        json!({
+            "archive": project.path("lib/other-1.jar").to_string_lossy(),
+            "sources": project.url("picked/other-src.zip"),
+        }),
+    );
+    assert_eq!(result["attached"], true, "{result}");
+    assert_eq!(read(&other_stub), other);
+    assert_eq!(read(&definition(&mut client, "Other.id")), other);
     client.shutdown();
 }
 

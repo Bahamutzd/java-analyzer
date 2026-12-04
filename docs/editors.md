@@ -281,6 +281,23 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 - 桩文件在下载到源码包后就地换成源码，之后查到的就是源码包。
 - 来源记在缓存目录里，服务器重启后恢复的标签页也能查到；工程里的文件和其他文件返回 `null`。
 
+### `java-analyzer/attachSources`
+
+给依赖库的 jar 挂上源码包，用于编辑器里「下载源码」「选择源码」之后让服务器用上它：
+
+```jsonc
+// 参数：jar（路径或 file: URI）；sources 是用户选的源码包（sources jar 或 zip，名字不限）
+{ "archive": "file:///home/u/.m2/.../demo-1.0.jar", "sources": "file:///home/u/Downloads/demo-src.zip" }
+// 结果
+{ "attached": true, "sources": "file:///home/u/Downloads/demo-src.zip" }
+```
+
+- 不给 `sources` 时在本地找：jar 同目录下的 `<名字>-sources.jar`（Maven 本地仓库），或 Gradle 缓存里
+  同一版本的另一个哈希目录下的；找不到时 `attached` 为 `false`，不会去下载。
+- 挂上后，已经生成的桩文件就地换成源码（打开着的编辑器会收到文件变化），之后的跳转、`classFile`
+  打开源码，悬停的文档和参数名也随之更新；已有源码包时换成这一个。
+- 挂上的源码包在工程重新导入后保留，服务器重启后不保留。
+
 ### `java-analyzer/projectClasspath`
 
 模块运行或测试时的类路径和 JDK，用来拼 `java` 命令运行主类或测试。结果和调试器 `launch`

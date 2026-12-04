@@ -26,7 +26,10 @@ pub use crate::{
     jdk::{discover_jdk, jdk_containers, parse_feature_version, select_jdk},
     maven_settings::{set_client_setup as set_maven_setup, MavenSetup},
     runtime::{runtime_class_path, RuntimeClassPath},
-    sources::{coordinates_of, download_sources, maven_repository, sources_path, Coordinates},
+    sources::{
+        coordinates_of, download_sources, local_sources, maven_repository, sources_path,
+        Coordinates,
+    },
 };
 
 pub const CONFIG_FILE_NAME: &str = "java-analyzer.toml";
