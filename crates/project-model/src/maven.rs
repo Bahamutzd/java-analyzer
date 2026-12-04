@@ -911,8 +911,12 @@ impl Resolver {
     /// （见 `artifact_suffix`）的最高版本，避免离线或远程仓库不可达时因别的工程留下的纯 pom 目录顶掉已有构件；
     /// 区间里没有任何版本有构件文件时，退而取有 `.pom` 的最高版本（展开已安装的传递依赖并按缺件
     /// 交给 Maven 补下载）；只有 `*.lastUpdated` 的目录不算候选；一个都没有时原样返回区间，
-    /// 交给 Maven 自己按区间下载。软性版本（`1.0`）原样返回。
+    /// 交给 Maven 自己按区间下载。元版本 `RELEASE` / `LATEST` 见 [`Resolver::resolve_meta_version`]。
+    /// 软性版本（`1.0`）原样返回。
     fn resolve_version(&self, group: &str, artifact: &str, spec: &str, suffix: &str) -> String {
+        if matches!(spec, "RELEASE" | "LATEST") {
+            return self.resolve_meta_version(group, artifact, spec, suffix);
+        }
         let Some(ranges) = parse_range(spec) else {
             return spec.to_owned();
         };
@@ -932,25 +936,111 @@ impl Resolver {
                 .and_then(|(lower, upper)| lower.as_ref().or(upper.as_ref()))
                 .map_or_else(|| spec.to_owned(), |(v, _)| v.clone());
         }
+        let in_range_versions: Vec<String> = self
+            .local_versions(group, artifact)
+            .into_iter()
+            .filter(|v| ranges.iter().any(|range| in_range(v, range)))
+            .collect();
+        self.highest_installed(group, artifact, &in_range_versions, suffix)
+            .unwrap_or_else(|| spec.to_owned())
+    }
+
+    /// 元版本：`RELEASE` 是最新的正式版，`LATEST` 是最新的版本（含 SNAPSHOT）。先看本地仓库里
+    /// `maven-metadata*.xml` 记下的 `<release>` / `<latest>`（Maven 解析出的就是它们），那个版本有构件时
+    /// 用它；否则和区间一样，在本地的版本目录里挑（`RELEASE` 不算 SNAPSHOT）。都没有时原样返回，交给 Maven。
+    fn resolve_meta_version(
+        &self,
+        group: &str,
+        artifact: &str,
+        spec: &str,
+        suffix: &str,
+    ) -> String {
+        let coord = Coord {
+            group: group.to_owned(),
+            artifact: artifact.to_owned(),
+        };
+        if self.reactor.contains_key(&coord) {
+            return spec.to_owned();
+        }
+        let release = spec == "RELEASE";
         let dir = self.repo.join(group.replace('.', "/")).join(artifact);
-        let in_range_versions: Vec<String> = std::fs::read_dir(&dir)
+        let recorded: Vec<String> = std::fs::read_dir(&dir)
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|v| ranges.iter().any(|range| in_range(v, range)))
+            .filter(|entry| {
+                entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with("maven-metadata") && name.ends_with(".xml")
+                })
+            })
+            .filter_map(|entry| {
+                let root = xml::parse(&std::fs::read_to_string(entry.path()).ok()?)?;
+                let versioning = root.child("versioning")?;
+                let version = if release {
+                    versioning.child_text("release")
+                } else {
+                    versioning
+                        .child_text("latest")
+                        .or_else(|| versioning.child_text("release"))
+                };
+                Some(version?.trim().to_owned())
+            })
+            .filter(|v| !v.is_empty())
             .collect();
+        let has_file = |v: &String| {
+            self.artifact_dir(group, artifact, v)
+                .join(format!("{artifact}-{v}{suffix}"))
+                .is_file()
+        };
+        if let Some(version) = recorded
+            .iter()
+            .filter(|v| has_file(v))
+            .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
+        {
+            return version.clone();
+        }
+        let candidates: Vec<String> = self
+            .local_versions(group, artifact)
+            .into_iter()
+            .filter(|v| !release || !v.ends_with("-SNAPSHOT"))
+            .collect();
+        self.highest_installed(group, artifact, &candidates, suffix)
+            .unwrap_or_else(|| spec.to_owned())
+    }
+
+    /// 本地仓库里一个构件的各个版本目录的名字。
+    fn local_versions(&self, group: &str, artifact: &str) -> Vec<String> {
+        let dir = self.repo.join(group.replace('.', "/")).join(artifact);
+        std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect()
+    }
+
+    /// `versions` 里目录中有 `{artifact}-{v}{suffix}` 的最高版本；一个都没有时取有 `.pom` 的最高版本。
+    fn highest_installed(
+        &self,
+        group: &str,
+        artifact: &str,
+        versions: &[String],
+        suffix: &str,
+    ) -> Option<String> {
         let highest_with = |ext: &str| {
-            in_range_versions
+            versions
                 .iter()
-                .filter(|v| dir.join(v).join(format!("{artifact}-{v}{ext}")).is_file())
+                .filter(|v| {
+                    self.artifact_dir(group, artifact, v)
+                        .join(format!("{artifact}-{v}{ext}"))
+                        .is_file()
+                })
                 // `1.0` 和 `1.0.0` 相等时按字符串定下来，不受目录顺序影响
                 .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
                 .cloned()
         };
-        highest_with(suffix)
-            .or_else(|| (suffix != ".pom").then(|| highest_with(".pom")).flatten())
-            .unwrap_or_else(|| spec.to_owned())
+        highest_with(suffix).or_else(|| (suffix != ".pom").then(|| highest_with(".pom")).flatten())
     }
 
     fn artifact_dir(&self, group: &str, artifact: &str, version: &str) -> PathBuf {
@@ -3901,6 +3991,45 @@ The following files have been resolved:\n\
         // 硬性的单个版本和软性版本都不看仓库里有没有更高的
         assert_eq!(libs("[1.0]"), ["g:lib:1.0"]);
         assert_eq!(libs("1.0"), ["g:lib:1.0"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 元版本 `RELEASE` / `LATEST`：没有 metadata 时取本地最高的（`RELEASE` 不算 SNAPSHOT），
+    /// metadata 记下的版本有构件时用它；经由传递依赖到达时也不算缺件。
+    #[test]
+    fn meta_versions_resolve_to_installed_versions() {
+        let dir = temp_dir("meta-version");
+        let repo = dir.join("repo");
+        for v in ["1.0", "1.2", "2.0-SNAPSHOT"] {
+            install_version(&repo, "lib", v, "");
+        }
+        let libs = |spec: &str| resolve_root(&dir, repo.clone(), &lib_dep(spec)).0;
+        assert_eq!(libs("RELEASE"), ["g:lib:1.2"]);
+        assert_eq!(libs("LATEST"), ["g:lib:2.0-SNAPSHOT"]);
+
+        write(
+            &repo.join("g/lib/maven-metadata-central.xml"),
+            "<metadata><groupId>g</groupId><artifactId>lib</artifactId><versioning>\
+             <latest>1.0</latest><release>1.0</release></versioning></metadata>",
+        );
+        assert_eq!(libs("RELEASE"), ["g:lib:1.0"]);
+        assert_eq!(libs("LATEST"), ["g:lib:1.0"]);
+        // metadata 记下的版本没有装进本地仓库时，退回本地的版本目录
+        write(
+            &repo.join("g/lib/maven-metadata-central.xml"),
+            "<metadata><versioning><release>3.0</release></versioning></metadata>",
+        );
+        assert_eq!(libs("RELEASE"), ["g:lib:1.2"]);
+
+        install_version(&repo, "mid", "1", &lib_dep("RELEASE"));
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            "<dependencies><dependency><groupId>g</groupId><artifactId>mid</artifactId>\
+             <version>1</version></dependency></dependencies>",
+        );
+        assert_eq!(libs, ["g:mid:1", "g:lib:1.2"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
