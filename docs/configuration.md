@@ -126,12 +126,13 @@ Maven 的 `<activation><jdk>` 按 `JAVA_HOME`（没有设置时按找到的最�
   - `buildSrc`：作为一个单独的模块导入（带着 Gradle API 等依赖），其中的 Java 代码照常分析；
     它只给构建脚本用，其他模块看不到它的类。
 - **都没有**：没有 `java-analyzer.toml` 时，在四层目录以内查找 Maven / Gradle 工程或手动配置，
-  跳过隐藏目录、`target`、`build`、`node_modules`、`src`（里面的 `pom.xml` 是测试夹具）和符号链接。
-  找到工程根就不继续向下搜索，按多根工作区合并；没有找到时仍按目录约定找源码根
-  （`src/main/java`、`src/test/java`、`src`）。
+  跳过隐藏目录、`target`、`build`、`node_modules` 和符号链接。找到工程根就不继续向下搜索，
+  按多根工作区合并；没有找到时仍按目录约定找源码根（`src/main/java`、`src/test/java`、`src`）。
   例外是**工作区根目录自己**是个 Maven 工程：它只导入 reactor 里 `<modules>` 列出的模块，
-  根 POM 旁边没列进来、各自一个 `pom.xml` 的独立工程也作为根导入（已经导入的模块目录跳过，
-  不会重复导入）。Gradle 根不这样：它的导入器自己遍历 `settings.gradle` 里的子工程。
+  根 POM 旁边没列进来、各自一个 `pom.xml` 的独立 Maven 工程（以及 `java-analyzer.toml`）也作为根导入。
+  reactor 里的模块目录（含嵌套的）整个跳过，不会重复导入；`src` 也跳过（里面的 `pom.xml` 是测试夹具、
+  archetype 模板之类）；其中的 Gradle 工程不导入，打开 Maven 工程时不会自动运行 Gradle，需要时把它的
+  目录作为另一个工作区根打开。Gradle 根不这样：它的导入器自己遍历 `settings.gradle` 里的子工程。
 - `pom.xml`、`*.gradle(.kts)`、`gradle.properties`、`libs.versions.toml`、`java-analyzer.toml`
   变化后自动重新导入。
 - `target/generated-sources/*`、`build/generated/sources/*` 下的代码作为源码参与分析。
