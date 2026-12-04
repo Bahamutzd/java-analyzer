@@ -408,6 +408,83 @@ class Main {
 }
 
 #[test]
+fn call_hierarchy_from_field() {
+    let fx = fixture(
+        r#"
+class Main {
+    int cou$0nt;
+    void read() { System.out.println(count); }
+    void write() { count = 1; count++; }
+    void other() {}
+}
+"#,
+    );
+    let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
+    assert_eq!(items[0].name, "count");
+    let key = items[0].key.clone().unwrap();
+    let mut incoming: Vec<(String, usize)> = hierarchy::incoming_calls(&fx.db, &key)
+        .into_iter()
+        .map(|c| (c.target.name.to_string(), c.ranges.len()))
+        .collect();
+    incoming.sort();
+    assert_eq!(incoming, [("read".to_owned(), 1), ("write".to_owned(), 2)]);
+}
+
+#[test]
+fn call_hierarchy_from_class_without_constructors_lists_instance_creations() {
+    let fx = fixture(
+        r#"
+import java.util.*;
+import java.util.function.*;
+class Fo$0o {}
+class Use {
+    Foo field;
+    Foo make() { return new Foo(); }
+    List<Foo> list() { return new ArrayList<Foo>(); }
+    Supplier<Foo> supplier() { return Foo::new; }
+    Foo[] array() { return new Foo[2]; }
+}
+"#,
+    );
+    let items = hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).unwrap();
+    assert_eq!(items[0].name, "Foo");
+    let key = items[0].key.clone().unwrap();
+    let mut incoming: Vec<String> = hierarchy::incoming_calls(&fx.db, &key)
+        .into_iter()
+        .map(|c| c.target.name.to_string())
+        .collect();
+    incoming.sort();
+    assert_eq!(incoming, ["make", "supplier"]);
+}
+
+#[test]
+fn call_hierarchy_from_class_uses_its_only_constructor() {
+    let one = fixture(
+        r#"
+class Fo$0o { Foo(int x) {} }
+class Use { Foo make() { return new Foo(1); } }
+"#,
+    );
+    let items = hierarchy::prepare_call_hierarchy(&one.db, position(&one)).unwrap();
+    let key = items[0].key.clone().unwrap();
+    let incoming = hierarchy::incoming_calls(&one.db, &key);
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(incoming[0].target.name, "make");
+
+    // 写了多个构造器时不知道指哪个；接口也不是调用层级的起点
+    for text in [
+        "class Fo$0o { Foo() {} Foo(int x) {} }",
+        "interface Fo$0o {}",
+    ] {
+        let fx = fixture(text);
+        assert!(
+            hierarchy::prepare_call_hierarchy(&fx.db, position(&fx)).is_none(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn file_structure_is_nested() {
     let fx = fixture(
         r#"

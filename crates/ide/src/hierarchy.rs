@@ -2,8 +2,8 @@
 
 use base_db::{workspace, Db};
 use hir::{
-    class_data, direct_supers, source_class_index, BodyId, ClassId, Definition, Resolution,
-    Semantics,
+    class_data, direct_supers, source_class_index, BodyId, ClassId, ClassKind, Definition,
+    MethodId, Modifiers, Resolution, Semantics,
 };
 use ide_db::search::find_references;
 use syntax::{SyntaxKind, TextRange};
@@ -28,10 +28,53 @@ pub(crate) fn prepare_call_hierarchy(
 ) -> Option<Vec<NavigationTarget>> {
     let file = position_file(db, position)?;
     let (_, def) = definition_at(db, file, position.offset)?;
-    match def {
-        Definition::Method(_) => Some(to_nav(db, &def).into_iter().collect()),
+    let def = match def {
+        // 字段的调用方是读写它的方法
+        Definition::Method(_) | Definition::Field(_) => def,
+        Definition::Class(class) => class_call_target(db, class)?,
+        _ => return None,
+    };
+    Some(to_nav(db, &def).into_iter().collect())
+}
+
+/// 在类上打开调用层级：类里只写了一个构造器时就是它；一个都没写（默认构造器、record 的规范构造器、
+/// Lombok 生成的构造器）时是类本身，调用方是创建它的实例的地方（见 [`creates_instance`]）。
+/// 写了多个构造器时不知道指哪个。
+fn class_call_target(db: &dyn Db, class: ClassId) -> Option<Definition> {
+    let data = class_data(db, class)?;
+    if !data.is_source || !matches!(data.kind, ClassKind::Class | ClassKind::Record) {
+        return None;
+    }
+    let explicit: Vec<u32> = data
+        .constructors()
+        .filter(|(_, m)| !m.flags.contains(Modifiers::SYNTHETIC))
+        .map(|(idx, _)| idx)
+        .collect();
+    match explicit.as_slice() {
+        [] => Some(Definition::Class(class)),
+        [idx] => Some(Definition::Method(MethodId { class, idx: *idx })),
         _ => None,
     }
+}
+
+/// 对类的引用 `node` 是否在创建实例：`new Foo(...)` 里的类名（不含类型实参里的），或者 `Foo::new`。
+fn creates_instance(node: &syntax::SyntaxNode) -> bool {
+    for ancestor in node.ancestors() {
+        match ancestor.kind() {
+            SyntaxKind::TYPE_ARG_LIST
+            | SyntaxKind::ARG_LIST
+            | SyntaxKind::CLASS_BODY
+            | SyntaxKind::ARRAY_CREATION_EXPR => return false,
+            SyntaxKind::NEW_EXPR => return true,
+            SyntaxKind::METHOD_REF => {
+                return ancestor
+                    .last_token()
+                    .is_some_and(|t| t.kind() == SyntaxKind::NEW_KW)
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn group(db: &dyn Db, edges: Vec<(Definition, TextRange)>) -> Vec<CallItem> {
@@ -59,6 +102,8 @@ pub(crate) fn incoming_calls(db: &dyn Db, key: &DefKey) -> Vec<CallItem> {
         return Vec::new();
     };
     let sema = Semantics::new(db);
+    // 类本身作为调用层级的起点时（没有写构造器），只算创建实例的地方，不算类型引用
+    let instances_only = matches!(def, Definition::Class(_));
     let mut edges = Vec::new();
     for reference in find_references(db, &def) {
         let Some(file) = base_db::source_file(db, reference.file_id) else {
@@ -75,6 +120,9 @@ pub(crate) fn incoming_calls(db: &dyn Db, key: &DefKey) -> Vec<CallItem> {
                 None => continue,
             },
         };
+        if instances_only && !creates_instance(&node) {
+            continue;
+        }
         // 调用者：包含调用点的方法；字段初始化式和初始化块里的调用记在类上
         let caller = node
             .ancestors()
