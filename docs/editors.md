@@ -352,6 +352,42 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 通知会合并：第一次修改之后约 300 毫秒才发，这期间的修改只算一次，连续输入时最多每 300 毫秒一次。
 没有声明的客户端不会收到它。
 
+### `java-analyzer/extractInterfaceInfo` / `java-analyzer/extractInterface`
+
+给有对话框的客户端分两步做提取接口。两个请求都在 `capabilities.experimental` 里声明；
+服务器不保存状态，`extractInterface` 用当前文档内容重新计算，不依赖 Info 是否被调用过。
+
+`Info` 的参数和结果：
+
+```jsonc
+// 参数：光标放在顶层类、枚举或记录的名字上
+{ "textDocument": { "uri": "file:///w/src/app/MainImpl.java" }, "position": { "line": 1, "character": 16 } }
+// 结果：候选接口名、可以提取的方法（handleIdentifier 原样传回）、可以放置接口的包
+{
+  "className": "Main",
+  "members": [{ "name": "hello", "typeName": "void", "parameters": [], "handleIdentifier": "32" }],
+  "packages": ["app"]
+}
+```
+
+`Edit` 的参数是上面的光标加上 `name`、`package` 和选中的 `members`（空数组表示全部）：
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/MainImpl.java" },
+  "position": { "line": 1, "character": 16 },
+  "name": "Main",
+  "package": "app",
+  "members": ["32"]
+}
+```
+
+结果里的 `edit` 是普通的 LSP `WorkspaceEdit`，新接口用 `CreateFile` 加随后的
+`TextDocumentEdit` 表示（客户端需要在 `capabilities.workspace.workspaceEdit.resourceOperations`
+里声明 `create`）。`problems` 里的 `severity` 是 `error` 或 `warning`，可选的 `location`
+指向冲突代码。只有问题使重构完全不可行时 `edit` 才是 `null`；文档在两步之间被改动时，
+客户端应重新调用 `Edit`。
+
 ## 调试（Debug Adapter Protocol）
 
 `java-analyzer dap` 在标准输入输出上运行一个调试适配器（DAP，分帧方式和 LSP 一样）。

@@ -36,6 +36,10 @@ mod strings;
 mod suppress;
 mod surround;
 
+pub(crate) use extract_interface::{extract_interface_edit, extract_interface_info};
+pub use extract_interface::{
+    ExtractInterfaceInfo, ExtractInterfaceMember, RefactorProblem, RefactorSeverity,
+};
 pub(crate) use refactor::group_edits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

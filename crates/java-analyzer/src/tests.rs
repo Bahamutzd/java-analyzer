@@ -116,6 +116,8 @@ impl Client {
             "java-analyzer/classFile",
             "java-analyzer/projectClasspath",
             "java-analyzer/springBeanMarkers",
+            "java-analyzer/extractInterfaceInfo",
+            "java-analyzer/extractInterface",
         ] {
             assert_eq!(result["capabilities"]["experimental"][method], true);
         }
@@ -2179,5 +2181,87 @@ fn spring_bean_markers_changed_is_coalesced() {
         }),
     );
     client.wait_notification("java-analyzer/springBeanMarkersChanged", |_| true);
+    client.shutdown();
+}
+
+#[test]
+fn extract_interface_info_and_edit() {
+    let project = TempProject::new(&[(
+        "src/app/MainImpl.java",
+        "package app;\npublic class MainImpl {\n    public void hello() {}\n    public int count() { return 1; }\n}\n",
+    )]);
+    let caps = json!({
+        "workspace": {
+            "workspaceEdit": {
+                "documentChanges": true,
+                "resourceOperations": ["create", "rename", "delete"],
+            },
+        },
+    });
+    let mut client = Client::start(&project.root, caps);
+    let url = project.url("src/app/MainImpl.java");
+    let text = std::fs::read_to_string(project.path("src/app/MainImpl.java")).unwrap();
+    client.open(&url, &text);
+    let position = json!({ "line": 1, "character": 16 });
+
+    let info = client.request_raw(
+        "java-analyzer/extractInterfaceInfo",
+        json!({ "textDocument": { "uri": url }, "position": position }),
+    );
+    assert_eq!(info["className"], "Main");
+    assert_eq!(info["packages"], json!(["app"]));
+    let members = info["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["name"], "hello");
+    assert_eq!(members[0]["typeName"], "void");
+    assert_eq!(members[0]["parameters"], json!([]));
+    let handle = members[0]["handleIdentifier"].as_str().unwrap().to_owned();
+
+    let result = client.request_raw(
+        "java-analyzer/extractInterface",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position,
+            "name": "Main",
+            "package": "app",
+            "members": [handle],
+        }),
+    );
+    assert_eq!(result["problems"], json!([]));
+    let changes = result["edit"]["documentChanges"].as_array().unwrap();
+    assert!(changes
+        .iter()
+        .any(|c| c["kind"] == "create" && c["uri"].as_str().unwrap().ends_with("/Main.java")));
+    let created_uri = changes.iter().find(|c| c["kind"] == "create").unwrap()["uri"].clone();
+    let created = changes
+        .iter()
+        .find(|c| c["edits"].is_array() && c["textDocument"]["uri"] == created_uri)
+        .unwrap()["edits"][0]["newText"]
+        .as_str()
+        .unwrap();
+    assert!(created.contains("public interface Main {"));
+    assert!(created.contains("void hello();"));
+    assert!(!created.contains("count();"));
+    let class_edit = changes
+        .iter()
+        .find(|c| c["edits"].is_array() && c["textDocument"]["uri"] == json!(url))
+        .unwrap();
+    let edits = class_edit["edits"].as_array().unwrap();
+    assert!(edits.iter().any(|e| e["newText"] == " implements Main"));
+    assert!(edits.iter().any(|e| e["newText"] == "@Override\n    "));
+
+    // 同名类已存在时只返回问题，编辑为 null（服务器不保存状态，可用同一会话再试）
+    let conflict = client.request_raw(
+        "java-analyzer/extractInterface",
+        json!({
+            "textDocument": { "uri": url },
+            "position": position,
+            "name": "MainImpl",
+            "package": "app",
+            "members": [handle],
+        }),
+    );
+    assert_eq!(conflict["edit"], Value::Null);
+    assert_eq!(conflict["problems"][0]["severity"], "error");
     client.shutdown();
 }

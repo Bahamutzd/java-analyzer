@@ -1,6 +1,6 @@
 //! LSP 之外的扩展请求。
 
-use lsp_types::Url;
+use lsp_types::{Location, Position, TextDocumentIdentifier, Url, WorkspaceEdit};
 use serde::{Deserialize, Serialize};
 
 /// `java-analyzer/classFile`：按 class 文件的位置（jar / jmod / 目录 + 条目名）或类的二进制名，
@@ -91,4 +91,84 @@ pub enum SpringBeanMarkersChanged {}
 impl lsp_types::notification::Notification for SpringBeanMarkersChanged {
     type Params = serde_json::Value;
     const METHOD: &'static str = "java-analyzer/springBeanMarkersChanged";
+}
+
+/// 对话框驱动的提取接口：`Info` 返回候选名、包和成员，`extractInterface` 返回编辑和问题。
+/// 服务器不保存状态：`Edit` 必须由当前文档内容重新计算，不依赖 `Info` 被调用过。
+pub enum ExtractInterfaceInfo {}
+pub enum ExtractInterface {}
+
+impl lsp_types::request::Request for ExtractInterfaceInfo {
+    type Params = ExtractInterfaceInfoParams;
+    type Result = Option<ExtractInterfaceInfoResult>;
+    const METHOD: &'static str = "java-analyzer/extractInterfaceInfo";
+}
+
+impl lsp_types::request::Request for ExtractInterface {
+    type Params = ExtractInterfaceParams;
+    type Result = ExtractInterfaceResult;
+    const METHOD: &'static str = "java-analyzer/extractInterface";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractInterfaceInfoParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractInterfaceInfoResult {
+    pub class_name: String,
+    pub members: Vec<ExtractInterfaceMember>,
+    /// 可以放置新接口的包，当前包排在最前。
+    pub packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractInterfaceMember {
+    pub name: String,
+    pub type_name: String,
+    /// 方法的参数类型。
+    pub parameters: Option<Vec<String>>,
+    /// Info 返回、Edit 原样传回的成员标识。
+    pub handle_identifier: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractInterfaceParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    pub name: String,
+    #[serde(default)]
+    pub package: String,
+    /// 空表示全部成员。
+    #[serde(default)]
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractInterfaceResult {
+    pub edit: Option<WorkspaceEdit>,
+    pub problems: Vec<RefactorProblem>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefactorProblem {
+    pub severity: RefactorSeverity,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<Location>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefactorSeverity {
+    Error,
+    Warning,
 }

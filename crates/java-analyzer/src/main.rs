@@ -320,6 +320,8 @@ fn server_capabilities(config: &Config) -> anyhow::Result<serde_json::Value> {
             [
                 <lsp_ext::ClassFile as lsp::request::Request>::METHOD,
                 <lsp_ext::SpringBeanMarkers as lsp::request::Request>::METHOD,
+                <lsp_ext::ExtractInterfaceInfo as lsp::request::Request>::METHOD,
+                <lsp_ext::ExtractInterface as lsp::request::Request>::METHOD,
                 project_classpath::METHOD,
             ]
             .into_iter()

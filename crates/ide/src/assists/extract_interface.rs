@@ -1,18 +1,53 @@
-//! 提取接口：把顶层类的公开实例方法提到一个新接口里（同一个包、同一个目录），
-//! 类加上 `implements`，被提取的方法标上 `@Override`。
+//! 提取接口：把顶层类的公开实例方法提到一个新接口里，类加上 `implements`，被提取的方法标上 `@Override`。
 //!
-//! 接口名取类名去掉 `Impl` 后缀，没有这个后缀时在前面加 `I`；同名的类已经存在时不提供。
+//! 同时给编辑器协议提供两步接口：`info` 返回对话框要显示的候选名、包和成员；
+//! `edit` 用对话框的选择重新计算并返回一个 `SourceChange` 和问题列表，服务器不保存状态。
+//!
+//! 接口名默认取类名去掉 `Impl` 后缀，没有这个后缀时在前面加 `I`；同名的类已经存在时报错。
 //! 类的类型参数原样带到接口上。已经标了 `@Override` 的方法属于别的契约，不提取。
 
+use base_db::Db;
 use hir::{class_data, ClassKind};
 use ide_db::TextEdit;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind,
+    SyntaxKind, TextSize,
 };
 
 use super::{indent_in, Assist, AssistCtx, AssistKind};
-use crate::SourceChange;
+use crate::{FilePosition, SourceChange};
+
+/// 对话框里的一行成员。`handle` 原样从 Info 传回 Edit。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractInterfaceMember {
+    pub name: String,
+    /// 方法的返回类型（含数组维度）。
+    pub type_name: String,
+    /// 方法的参数类型；extract interface 只列方法，所以总是 `Some`。
+    pub parameters: Option<Vec<String>>,
+    pub handle: String,
+}
+
+/// Info 的结果：对话框需要的最小信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractInterfaceInfo {
+    pub class_name: String,
+    pub members: Vec<ExtractInterfaceMember>,
+    pub packages: Vec<String>,
+}
+
+/// 一次重构的问题；`error` 表示不能生成编辑。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefactorProblem {
+    pub severity: RefactorSeverity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefactorSeverity {
+    Error,
+    Warning,
+}
 
 fn annotation_name(annotation: &ast::Annotation) -> Option<String> {
     annotation.name()?.segments().last().map(|s| s.to_string())
@@ -27,8 +62,9 @@ fn interface_name(class_name: &str) -> String {
 
 /// 一个被提取的方法：接口里的声明各行，以及要插 `@Override` 的位置和缩进。
 struct Extracted {
+    member: ExtractInterfaceMember,
     lines: Vec<String>,
-    override_at: syntax::TextSize,
+    override_at: TextSize,
     indent: String,
 }
 
@@ -82,10 +118,13 @@ fn extract(text: &str, method: &ast::MethodDecl) -> Option<Extracted> {
         signature.push_str(&type_params.syntax().text().to_string());
         signature.push(' ');
     }
-    signature.push_str(&format!(
-        "{}{} {}{}",
+    let type_name = format!(
+        "{}{}",
         ret.syntax().text(),
-        "[]".repeat(method.extra_dims()),
+        "[]".repeat(method.extra_dims())
+    );
+    signature.push_str(&format!(
+        "{type_name} {}{}",
         name.text(),
         params.syntax().text()
     ));
@@ -95,7 +134,23 @@ fn extract(text: &str, method: &ast::MethodDecl) -> Option<Extracted> {
     }
     signature.push(';');
     lines.push(signature);
+
     Some(Extracted {
+        member: ExtractInterfaceMember {
+            name: name.text().to_string(),
+            type_name,
+            parameters: Some(
+                params
+                    .params()
+                    .map(|p| {
+                        p.ty()
+                            .map(|t| t.syntax().text().to_string())
+                            .unwrap_or_default()
+                    })
+                    .collect(),
+            ),
+            handle: usize::from(override_at).to_string(),
+        },
         lines,
         override_at,
         indent,
@@ -104,48 +159,56 @@ fn extract(text: &str, method: &ast::MethodDecl) -> Option<Extracted> {
 
 /// 标识符 `name` 是否作为一个完整的词出现在 `text` 里。
 fn mentions(text: &str, name: &str) -> bool {
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let is_ident = |c: char| c.is_alphabetic() || c.is_alphanumeric() || c == '_' || c == '$';
     text.match_indices(name).any(|(i, _)| {
         !text[..i].chars().next_back().is_some_and(is_ident)
             && !text[i + name.len()..].chars().next().is_some_and(is_ident)
     })
 }
 
-pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
-    let Some(token) = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start()) else {
-        return;
-    };
-    let Some(decl) = token
+fn valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+struct Candidate {
+    decl: ast::TypeDecl,
+    name: String,
+    package: String,
+    extracted: Vec<Extracted>,
+    type_params: String,
+    type_args: String,
+    root: syntax::SyntaxNode,
+    file_id: crate::FileId,
+}
+
+fn candidate(ctx: &AssistCtx<'_>) -> Option<Candidate> {
+    let token = syntax::algo::pick_ident_token(&ctx.root, ctx.range.start())?;
+    let decl = token
         .parent()
         .and_then(ast::Name::cast)
         .and_then(|n| n.syntax().parent())
-        .and_then(ast::TypeDecl::cast)
-    else {
-        return;
-    };
+        .and_then(ast::TypeDecl::cast)?;
     // 只处理顶层类型：嵌套类的方法签名可能用到外层类的成员类型
     if decl
         .syntax()
         .parent()
         .is_none_or(|p| p.kind() != SyntaxKind::COMPILATION_UNIT)
     {
-        return;
+        return None;
     }
-    let Some(class) = ctx.sema.class_of_decl(ctx.file, &decl) else {
-        return;
-    };
-    let Some(data) = class_data(ctx.db, class) else {
-        return;
-    };
+    let class = ctx.sema.class_of_decl(ctx.file, &decl)?;
+    let data = class_data(ctx.db, class)?;
     if !matches!(
         data.kind,
         ClassKind::Class | ClassKind::Enum | ClassKind::Record
     ) {
-        return;
+        return None;
     }
-    let Some(body) = decl.body() else {
-        return;
-    };
+    let body = decl.body()?;
     let extracted: Vec<Extracted> = body
         .members()
         .filter_map(|m| match m {
@@ -154,24 +217,8 @@ pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         })
         .collect();
     if extracted.is_empty() {
-        return;
+        return None;
     }
-
-    let name = interface_name(&data.name);
-    let package = data
-        .binary_name
-        .rsplit_once('/')
-        .map_or("", |(p, _)| p)
-        .to_owned();
-    let binary = if package.is_empty() {
-        name.clone()
-    } else {
-        format!("{package}/{name}")
-    };
-    if hir::lookup_class(ctx.db, &binary).is_some() {
-        return;
-    }
-
     let type_params = decl
         .type_param_list()
         .map(|t| t.syntax().text().to_string())
@@ -187,16 +234,81 @@ pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         })
         .unwrap_or_default();
 
-    let mut members_text = Vec::new();
-    for item in &extracted {
-        let lines: Vec<String> = item.lines.iter().map(|l| format!("    {l}")).collect();
-        members_text.push(lines.join("\n"));
+    Some(Candidate {
+        decl,
+        name: interface_name(&data.name),
+        package: data
+            .binary_name
+            .rsplit_once('/')
+            .map_or("", |(p, _)| p)
+            .replace('/', "."),
+        extracted,
+        type_params,
+        type_args,
+        root: ctx.root.clone(),
+        file_id: ctx.file_id,
+    })
+}
+
+fn build(
+    db: &dyn Db,
+    candidate: &Candidate,
+    name: &str,
+    package: &str,
+    handles: &[String],
+) -> Result<SourceChange, Vec<RefactorProblem>> {
+    let mut problems = Vec::new();
+    if !valid_identifier(name) {
+        problems.push(RefactorProblem {
+            severity: RefactorSeverity::Error,
+            message: format!("`{name}` is not a valid Java identifier"),
+        });
     }
+    let selected: Vec<&Extracted> = if handles.is_empty() {
+        candidate.extracted.iter().collect()
+    } else {
+        candidate
+            .extracted
+            .iter()
+            .filter(|item| handles.contains(&item.member.handle))
+            .collect()
+    };
+    if selected.is_empty() {
+        problems.push(RefactorProblem {
+            severity: RefactorSeverity::Error,
+            message: "Select at least one method to extract".to_owned(),
+        });
+    }
+    let binary = if package.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{}/{name}", package.replace('.', "/"))
+    };
+    if hir::lookup_class(db, &binary).is_some() {
+        problems.push(RefactorProblem {
+            severity: RefactorSeverity::Error,
+            message: format!("`{name}` already exists on the class path"),
+        });
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+
+    let members_text: Vec<String> = selected
+        .iter()
+        .map(|item| {
+            item.lines
+                .iter()
+                .map(|line| format!("    {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect();
     let body_text = members_text.join("\n\n");
 
     // 签名里用到的类型，照搬原文件的 import
     let mut imports = Vec::new();
-    if let Some(unit) = ast::CompilationUnit::cast(ctx.root.clone()) {
+    if let Some(unit) = ast::CompilationUnit::cast(candidate.root.clone()) {
         for import in unit.imports() {
             if import.is_static() || import.is_module() {
                 continue;
@@ -207,7 +319,7 @@ pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             let qualified = qualified.syntax().text().to_string();
             let used = import.is_on_demand()
                 || qualified.rsplit('.').next().is_some_and(|simple| {
-                    mentions(&body_text, simple) || mentions(&type_params, simple)
+                    mentions(&body_text, simple) || mentions(&candidate.type_params, simple)
                 });
             if used {
                 imports.push(import.syntax().text().to_string().trim().to_owned());
@@ -217,7 +329,7 @@ pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
     let mut file_text = String::new();
     if !package.is_empty() {
-        file_text.push_str(&format!("package {};\n\n", package.replace('/', ".")));
+        file_text.push_str(&format!("package {package};\n\n"));
     }
     if !imports.is_empty() {
         for import in &imports {
@@ -227,44 +339,54 @@ pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         file_text.push('\n');
     }
     file_text.push_str(&format!(
-        "public interface {name}{type_params} {{\n{body_text}\n}}\n"
+        "public interface {name}{} {{\n{body_text}\n}}\n",
+        candidate.type_params
     ));
 
     // 类头加上 implements，方法前加 `@Override`
     let mut edits = Vec::new();
-    let implemented = format!("{name}{type_args}");
-    match decl.implements_clause() {
+    let implemented = format!("{name}{}", candidate.type_args);
+    match candidate.decl.implements_clause() {
         Some(clause) => edits.push(TextEdit::insert(
             clause.syntax().text_range().end(),
             format!(", {implemented}"),
         )),
         None => {
-            let anchor = decl
+            let anchor = candidate
+                .decl
                 .permits_clause()
                 .map(|c| c.syntax().text_range().start())
                 .map(|start| (start, format!("implements {implemented} ")))
                 .or_else(|| {
-                    let end = decl
+                    let end = candidate
+                        .decl
                         .extends_clause()
                         .map(|c| c.syntax().text_range().end())
                         .or_else(|| {
-                            decl.record_components()
+                            candidate
+                                .decl
+                                .record_components()
                                 .map(|c| c.syntax().text_range().end())
                         })
                         .or_else(|| {
-                            decl.type_param_list()
+                            candidate
+                                .decl
+                                .type_param_list()
                                 .map(|c| c.syntax().text_range().end())
                         })
-                        .or_else(|| decl.name().map(|n| n.syntax().text_range().end()))?;
+                        .or_else(|| candidate.decl.name().map(|n| n.syntax().text_range().end()))?;
                     Some((end, format!(" implements {implemented}")))
                 });
             let Some((at, text)) = anchor else {
-                return;
+                return Err(vec![RefactorProblem {
+                    severity: RefactorSeverity::Error,
+                    message: "Cannot add an `implements` clause to this declaration".to_owned(),
+                }]);
             };
             edits.push(TextEdit::insert(at, text));
         }
     }
-    for item in &extracted {
+    for item in &selected {
         edits.push(TextEdit::insert(
             item.override_at,
             format!("@Override\n{}", item.indent),
@@ -272,14 +394,84 @@ pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
     edits.sort_by_key(|e| e.range.start());
 
+    Ok(SourceChange {
+        edits: vec![(candidate.file_id, edits)],
+        file_renames: Vec::new(),
+        file_creates: vec![(candidate.file_id, format!("{name}.java"), file_text)],
+    })
+}
+
+pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
+    let Some(candidate) = candidate(ctx) else {
+        return;
+    };
+    let Ok(change) = build(ctx.db, &candidate, &candidate.name, &candidate.package, &[]) else {
+        return;
+    };
     out.push(Assist {
         id: "extract_interface",
-        label: base_db::tr!("提取接口 `{name}`", "Extract interface `{name}`"),
+        label: base_db::tr!("提取接口 `{0}`", "Extract interface `{0}`", candidate.name),
         kind: AssistKind::RefactorExtract,
-        change: SourceChange {
-            edits: vec![(ctx.file_id, edits)],
-            file_renames: Vec::new(),
-            file_creates: vec![(ctx.file_id, format!("{name}.java"), file_text)],
-        },
+        change,
     });
+}
+
+fn ctx_at(db: &dyn Db, position: FilePosition) -> Option<AssistCtx<'_>> {
+    let file = base_db::source_file(db, position.file_id)?;
+    let text: &str = file.text(db);
+    let root = base_db::parse(db, file).syntax_node();
+    let range = syntax::TextRange::empty(position.offset);
+    if !root.text_range().contains_range(range) {
+        return None;
+    }
+    Some(AssistCtx {
+        db,
+        sema: hir::Semantics::new(db),
+        file,
+        file_id: position.file_id,
+        text,
+        root,
+        range,
+    })
+}
+
+/// 对话框需要的候选信息。光标必须放在类/枚举/记录的名字上。
+pub(crate) fn extract_interface_info(
+    db: &dyn Db,
+    position: FilePosition,
+) -> Option<ExtractInterfaceInfo> {
+    let ctx = ctx_at(db, position)?;
+    let candidate = candidate(&ctx)?;
+    Some(ExtractInterfaceInfo {
+        class_name: candidate.name,
+        members: candidate
+            .extracted
+            .iter()
+            .map(|item| item.member.clone())
+            .collect(),
+        packages: vec![candidate.package],
+    })
+}
+
+/// 按对话框的选择重新计算编辑；不依赖 Info 是否被调用过。
+pub(crate) fn extract_interface_edit(
+    db: &dyn Db,
+    position: FilePosition,
+    name: &str,
+    package: &str,
+    members: &[String],
+) -> Result<SourceChange, Vec<RefactorProblem>> {
+    let Some(ctx) = ctx_at(db, position) else {
+        return Err(vec![RefactorProblem {
+            severity: RefactorSeverity::Error,
+            message: "Place the caret on a top-level class, enum or record".to_owned(),
+        }]);
+    };
+    let Some(candidate) = candidate(&ctx) else {
+        return Err(vec![RefactorProblem {
+            severity: RefactorSeverity::Error,
+            message: "Place the caret on a top-level class, enum or record".to_owned(),
+        }]);
+    };
+    build(db, &candidate, name, package, members)
 }

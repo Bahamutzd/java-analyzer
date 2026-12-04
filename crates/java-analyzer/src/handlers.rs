@@ -1529,6 +1529,77 @@ fn entry_binary_name(archive: Option<&std::path::Path>, entry: &str) -> Option<S
     Some(name.to_owned())
 }
 
+/// `java-analyzer/extractInterfaceInfo`：对话框需要的接口名、包和成员。
+pub fn extract_interface_info(
+    snap: Snapshot,
+    params: lsp_ext::ExtractInterfaceInfoParams,
+) -> anyhow::Result<Option<lsp_ext::ExtractInterfaceInfoResult>> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let Some(info) = snap.analysis.extract_interface_info(position)? else {
+        return Ok(None);
+    };
+    Ok(Some(lsp_ext::ExtractInterfaceInfoResult {
+        class_name: info.class_name,
+        members: info
+            .members
+            .into_iter()
+            .map(|m| lsp_ext::ExtractInterfaceMember {
+                name: m.name,
+                type_name: m.type_name,
+                parameters: m.parameters,
+                handle_identifier: m.handle,
+            })
+            .collect(),
+        packages: info.packages,
+    }))
+}
+
+/// `java-analyzer/extractInterface`：按用户选择重新计算编辑，不保存 Info 的状态。
+pub fn extract_interface(
+    snap: Snapshot,
+    params: lsp_ext::ExtractInterfaceParams,
+) -> anyhow::Result<lsp_ext::ExtractInterfaceResult> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    match snap.analysis.extract_interface_edit(
+        position,
+        &params.name,
+        &params.package,
+        &params.members,
+    )? {
+        Ok(change) => Ok(lsp_ext::ExtractInterfaceResult {
+            edit: Some(proto::workspace_edit(&snap, &change)?),
+            problems: Vec::new(),
+        }),
+        Err(problems) => Ok(lsp_ext::ExtractInterfaceResult {
+            edit: None,
+            problems: problems.into_iter().map(extract_problem).collect(),
+        }),
+    }
+}
+
+fn extract_problem(problem: ide::RefactorProblem) -> lsp_ext::RefactorProblem {
+    lsp_ext::RefactorProblem {
+        severity: match problem.severity {
+            ide::RefactorSeverity::Error => lsp_ext::RefactorSeverity::Error,
+            ide::RefactorSeverity::Warning => lsp_ext::RefactorSeverity::Warning,
+        },
+        message: problem.message,
+        location: None,
+    }
+}
+
 #[cfg(test)]
 mod path_tests {
     use std::path::Path;

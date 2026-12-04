@@ -61,7 +61,10 @@ pub use ide_diagnostics::{
 pub use salsa::Cancelled;
 
 pub use crate::{
-    assists::{Assist, AssistKind},
+    assists::{
+        Assist, AssistKind, ExtractInterfaceInfo, ExtractInterfaceMember, RefactorProblem,
+        RefactorSeverity,
+    },
     beans::{BeanMarker, BeanMarkerDirection, BeanMarkerTarget},
     change_signature::SignatureUpdate,
     code_lens::{CodeLens, CodeLensKind},
@@ -720,6 +723,25 @@ impl Analysis {
     /// 光标 / 选区处可用的代码操作。
     pub fn assists(&self, range: FileRange) -> Cancellable<Vec<Assist>> {
         self.with_db(|db| assists::assists(db, range))
+    }
+
+    /// 提取接口对话框的数据：候选接口名、包和可以提取的方法。
+    pub fn extract_interface_info(
+        &self,
+        position: FilePosition,
+    ) -> Cancellable<Option<ExtractInterfaceInfo>> {
+        self.with_db(|db| assists::extract_interface_info(db, position))
+    }
+
+    /// 按对话框的选择计算提取接口的编辑；服务器不保存 Info 的状态。
+    pub fn extract_interface_edit(
+        &self,
+        position: FilePosition,
+        name: &str,
+        package: &str,
+        members: &[String],
+    ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
+        self.with_db(|db| assists::extract_interface_edit(db, position, name, package, members))
     }
 
     /// 光标处的声明的签名被改过（`tracker` 是这个文件的签名记录）：按新签名更新用法的操作。
