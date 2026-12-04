@@ -27,6 +27,7 @@
 | `diagnostics.unusedSymbols` | `true` | 是否提示未使用的局部变量和私有成员 |
 | `diagnostics.workspace` | 自动 | 是否计算整个工程的诊断（`workspace/diagnostic`，客户端的问题列表用），只含错误和警告；不设置时，源文件不超过 3000 个才计算 |
 | `diagnostics.inspections` | `true` | 是否做流分析（不可达语句、缺少 `return`、未初始化的局部变量、未处理的受检异常）和表达式检查（`==` 比较字符串、自我赋值、自我比较） |
+| `format` | 无 | 格式化的代码风格，键和 `.editorconfig` 里的相同（如 `{ "indent_size": 2, "ij_java_brace_style": "next_line" }`），值可以是字符串、数字或布尔值；可用的键见 [代码风格](#代码风格editorconfig)。覆盖编辑器传来的 tabSize / insertSpaces，工程里的 `.editorconfig` 设置了的项又覆盖它。只用于格式化，import 布局仍只读 `.editorconfig` |
 
 修改 `jdkHome`、`maven.*`、`gradle.*` 会触发重新导入工程。
 
@@ -222,7 +223,8 @@ ij_java_imports_layout = *,|,javax.**,java.**,|,$*
 格式化（整个文件、选中范围、输入时）按 `.editorconfig` 里对 `*.java` 生效的设置排版。读取的文件和
 import 布局相同，也按目录生效：源文件所在目录和上面各级目录里的，里层目录的覆盖外层的，同一文件里后面的节
 覆盖前面的，`root = true` 之前的文件不再生效，值为 `unset` 表示取消外层的设置。
-`.editorconfig` 没有设置的缩进项用编辑器传来的 tabSize / insertSpaces。
+`.editorconfig` 没有设置的项用服务器选项 `format` 里的（键名相同），再没有的缩进项用编辑器传来的
+tabSize / insertSpaces。
 
 ```ini
 [*.java]

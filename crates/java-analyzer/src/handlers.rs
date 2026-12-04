@@ -946,8 +946,9 @@ pub fn code_action_resolve(
     Ok(action)
 }
 
-/// 编辑器给的格式化选项；`.editorconfig` 里设置了的项在分析层覆盖它们。
-fn format_options(options: &lsp::FormattingOptions) -> ide::FormatOptions {
+/// 编辑器给的格式化选项，叠上用户配置里的代码风格（`format`）；工程的 `.editorconfig` 里
+/// 设置了的项在分析层再覆盖它们。
+fn format_options(snap: &Snapshot, options: &lsp::FormattingOptions) -> ide::FormatOptions {
     let size = options.tab_size.max(1) as usize;
     ide::FormatOptions {
         indent_size: size,
@@ -956,6 +957,7 @@ fn format_options(options: &lsp::FormattingOptions) -> ide::FormatOptions {
         insert_final_newline: options.insert_final_newline == Some(true),
         ..ide::FormatOptions::default()
     }
+    .with_editorconfig(&snap.config.format_style())
 }
 
 pub fn formatting(
@@ -966,7 +968,7 @@ pub fn formatting(
     let doc = snap.doc(file_id)?;
     let edits = snap
         .analysis
-        .format(file_id, None, &format_options(&params.options))?;
+        .format(file_id, None, &format_options(&snap, &params.options))?;
     Ok(Some(
         edits
             .iter()
@@ -982,9 +984,11 @@ pub fn range_formatting(
     let file_id = snap.file_id(&params.text_document.uri)?;
     let doc = snap.doc(file_id)?;
     let range = doc.text_range(params.range);
-    let edits = snap
-        .analysis
-        .format(file_id, Some(range), &format_options(&params.options))?;
+    let edits = snap.analysis.format(
+        file_id,
+        Some(range),
+        &format_options(&snap, &params.options),
+    )?;
     Ok(Some(
         edits
             .iter()
@@ -1001,9 +1005,9 @@ pub fn on_type_formatting(
     let Some(typed) = params.ch.chars().next() else {
         return Ok(None);
     };
-    let edits = snap
-        .analysis
-        .on_type_format(position, typed, &format_options(&params.options))?;
+    let edits =
+        snap.analysis
+            .on_type_format(position, typed, &format_options(&snap, &params.options))?;
     Ok(Some(
         edits
             .iter()

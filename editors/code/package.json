@@ -199,6 +199,18 @@
           "default": true,
           "description": "Decompile method bodies into the stub opened for a library class without sources; when off, the stub has signatures only."
         },
+        "java-analyzer.format": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean"
+            ]
+          },
+          "markdownDescription": "Code style for formatting, using the same keys as `.editorconfig` (for example `{ \"indent_size\": 2, \"ij_java_brace_style\": \"next_line\" }`). Overrides the editor's indentation settings; settings in the project's `.editorconfig` take precedence."
+        },
         "java-analyzer.diagnostics.semantic": {
           "type": "boolean",
           "default": true,

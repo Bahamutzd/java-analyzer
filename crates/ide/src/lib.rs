@@ -48,7 +48,7 @@ pub use ide_completion::{
     CompletionConfig, CompletionItem, CompletionItemKind, CompletionList,
     CompletionResolve as DefKey,
 };
-pub use ide_db::{QueryExecutions, SymbolKind, TextEdit};
+pub use ide_db::{editorconfig::EditorConfig, QueryExecutions, SymbolKind, TextEdit};
 
 /// 不依赖工程的纯文本格式化：解析 `text` 并返回格式化的修改。
 pub fn format_text(text: &str, options: &FormatOptions) -> Vec<TextEdit> {

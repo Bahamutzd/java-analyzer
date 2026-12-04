@@ -1031,6 +1031,84 @@ fn code_lens_carries_the_configured_command() {
     client.shutdown();
 }
 
+/// 把 LSP 的文本编辑应用到（只含 ASCII 的）文本上。
+fn apply_lsp_edits(text: &str, edits: &Value) -> String {
+    let offset = |pos: &Value| -> usize {
+        let line = pos["line"].as_u64().unwrap() as usize;
+        let start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
+        start + pos["character"].as_u64().unwrap() as usize
+    };
+    let mut edits: Vec<(usize, usize, &str)> = edits
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let range = &e["range"];
+            (
+                offset(&range["start"]),
+                offset(&range["end"]),
+                e["newText"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    edits.sort_by_key(|&(start, _, _)| std::cmp::Reverse(start));
+    let mut text = text.to_owned();
+    for (start, end, new_text) in edits {
+        text.replace_range(start..end, new_text);
+    }
+    text
+}
+
+#[test]
+fn formatting_uses_the_configured_code_style() {
+    const STYLED: &str =
+        "package app;\n\nclass Styled {\n    void f() {\n        int x = 1;\n    }\n}";
+    const OWN: &str = "package app.own;\n\nclass Own {\n  void f() {\n    int x = 1;\n  }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Styled.java", STYLED),
+        ("src/app/own/Own.java", OWN),
+        ("src/app/own/.editorconfig", "[*.java]\nindent_size = 4\n"),
+    ]);
+    let options = json!({
+        "format": {
+            "indent_size": 2,
+            "ij_java_class_brace_style": "next_line",
+            "insert_final_newline": true,
+            "ij_java_imports_layout": ["ignored"],
+        }
+    });
+    let mut client = Client::start_with_options(&project.root, json!({}), options);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    wait_until_loaded(&mut client, &project);
+
+    let format = |client: &mut Client, path: &str, text: &str| {
+        let url = project.url(path);
+        client.open(&url, text);
+        let edits = client.request_raw(
+            "textDocument/formatting",
+            json!({
+                "textDocument": { "uri": url },
+                "options": { "tabSize": 4, "insertSpaces": true },
+            }),
+        );
+        apply_lsp_edits(text, &edits)
+    };
+    // 配置里的风格覆盖编辑器传来的 tabSize
+    assert_eq!(
+        format(&mut client, "src/app/Styled.java", STYLED),
+        "package app;\n\nclass Styled\n{\n  void f() {\n    int x = 1;\n  }\n}\n"
+    );
+    // 工程里的 `.editorconfig` 又覆盖配置
+    assert_eq!(
+        format(&mut client, "src/app/own/Own.java", OWN),
+        "package app.own;\n\nclass Own\n{\n    void f() {\n        int x = 1;\n    }\n}\n"
+    );
+    client.shutdown();
+}
+
 /// `textDocument/codeAction` 在 `needle` 处返回的操作。
 fn code_actions_at(client: &mut Client, url: &Url, text: &str, needle: &str) -> Vec<Value> {
     let position = position_of(text, needle, 0, 1);

@@ -30,6 +30,9 @@ pub struct UserConfig {
     pub download_sources: Option<bool>,
     /// 没有源码的依赖库类生成桩代码时反编译方法体；不设置时开启
     pub decompiler: Option<bool>,
+    /// 格式化的代码风格，键和 `.editorconfig` 里的相同（`indent_size`、`ij_java_brace_style`……），
+    /// 值可以是字符串、数字或布尔值。覆盖编辑器传来的缩进设置，工程里的 `.editorconfig` 又覆盖它
+    pub format: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -272,6 +275,19 @@ impl Config {
             config.update(options);
         }
         config
+    }
+
+    /// 用户配置里的代码风格（`format`），按 `.editorconfig` 的规则解读；数组、对象之类的值忽略。
+    pub fn format_style(&self) -> ide::EditorConfig {
+        ide::EditorConfig::from_pairs(self.user.format.iter().filter_map(|(key, value)| {
+            let value = match value {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => return None,
+            };
+            Some((key.as_str(), value))
+        }))
     }
 
     /// 点击 code lens 时执行的命令。

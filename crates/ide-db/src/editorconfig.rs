@@ -21,6 +21,24 @@ impl EditorConfig {
         config
     }
 
+    /// 由若干个键值对组成的设置（例如客户端配置里给的代码风格），规则和 `.editorconfig` 里的一样：
+    /// 键不区分大小写，后面的覆盖前面的，值为 `unset` 表示没有设置。
+    pub fn from_pairs<K: AsRef<str>, V: AsRef<str>>(
+        pairs: impl IntoIterator<Item = (K, V)>,
+    ) -> EditorConfig {
+        let mut config = EditorConfig::default();
+        for (key, value) in pairs {
+            let key = key.as_ref().trim().to_ascii_lowercase();
+            let value = value.as_ref().trim();
+            if value.eq_ignore_ascii_case("unset") {
+                config.properties.remove(&key);
+            } else {
+                config.properties.insert(key, value.to_owned());
+            }
+        }
+        config
+    }
+
     fn apply(&mut self, text: &str) {
         // 第一个节之前的是文件级的设置（只有 `root` 有意义）；`None` 表示还没进入任何节
         let mut applies: Option<bool> = None;
