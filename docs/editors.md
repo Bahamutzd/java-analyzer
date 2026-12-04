@@ -258,6 +258,29 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
   开头的模块名都会去掉。
 - 工程还在导入时，请求等导入完成再回答；可以用 `$/cancelRequest` 取消。
 
+### `java-analyzer/sourceOrigin`
+
+反过来，由跳转定义、`classFile` 等打开的依赖库 / JDK 缓存文件查它的来源，用于在库列表里定位当前文件、
+在标签页上显示来自哪个 jar。参数是 `{ "uri": "file:///..." }`，结果：
+
+```jsonc
+// 从源码包解压出来的源码
+{
+  "archive": "file:///usr/lib/jvm/jdk-21/lib/src.zip",
+  "entry": "java.base/java/util/ArrayList.java",
+  "binaryArchive": "file:///usr/lib/jvm/jdk-21/lib/modules",
+  "decompiled": false
+}
+// 没有源码时生成的桩代码：来源是类文件
+{ "archive": "file:///home/u/.m2/.../demo-1.0.jar", "entry": "org/demo/Bar.class", "decompiled": true }
+```
+
+- `archive` 是文件内容所在的归档：源码包里的条目带着它在包里的完整路径（JDK 9+ 的 `src.zip` 带模块目录），
+  桩代码对应类所在的 jar（或类目录）里最外层类的 `.class`；`binaryArchive` 只在 `archive` 是源码包时给出
+  （JDK 的类是 `lib/modules`，工程的语言级别低于 JDK 版本时是 `lib/ct.sym`）。
+- 桩文件在下载到源码包后就地换成源码，之后查到的就是源码包。
+- 来源记在缓存目录里，服务器重启后恢复的标签页也能查到；工程里的文件和其他文件返回 `null`。
+
 ### `java-analyzer/projectClasspath`
 
 模块运行或测试时的类路径和 JDK，用来拼 `java` 命令运行主类或测试。结果和调试器 `launch`

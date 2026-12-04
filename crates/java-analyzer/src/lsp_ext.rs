@@ -33,6 +33,36 @@ pub struct ClassFileResult {
     pub uri: Url,
 }
 
+/// `java-analyzer/sourceOrigin`：跳进依赖库 / JDK 的类时打开的缓存文件（[`ClassFile`]、跳转定义等
+/// 返回的 `file://` URI）来自哪个归档的哪个条目，供编辑器在库列表里定位。不是这类文件时为 `null`。
+pub enum SourceOrigin {}
+
+impl lsp_types::request::Request for SourceOrigin {
+    type Params = SourceOriginParams;
+    type Result = Option<SourceOriginResult>;
+    const METHOD: &'static str = "java-analyzer/sourceOrigin";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceOriginParams {
+    pub uri: Url,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceOriginResult {
+    /// 文件内容所在的归档：源码包（sources jar、JDK 的 `src.zip`），没有源码时是类所在的 jar 或目录
+    pub archive: Url,
+    /// 归档里的条目，例如 `java.base/java/util/ArrayList.java`、`org/demo/Bar.class`
+    pub entry: String,
+    /// `archive` 是源码包时，对应的二进制 jar
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_archive: Option<Url>,
+    /// 文件是由类文件生成的桩代码
+    pub decompiled: bool,
+}
+
 /// `java-analyzer/springBeanMarkers`：一个已打开文件里的全部 Spring 注入关系，两个方向一次给出，
 /// 供编辑器画行侧图标（不用每个注入点各发一次 `textDocument/implementation`）。
 pub enum SpringBeanMarkers {}

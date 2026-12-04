@@ -116,6 +116,7 @@ impl Client {
             "java-analyzer/classFile",
             "java-analyzer/projectClasspath",
             "java-analyzer/springBeanMarkers",
+            "java-analyzer/sourceOrigin",
             "java-analyzer/extractInterfaceInfo",
             "java-analyzer/extractInterface",
         ] {
@@ -1899,6 +1900,23 @@ classpath = [\"../lib/external-1.jar\"]
     );
     assert_ne!(prov_call, ext_call);
 
+    // 物化出来的文件能查到来源：源码包里的条目，以及对应的二进制 jar
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": ext_call }));
+    assert_eq!(
+        origin["archive"],
+        json!(project.url("lib/external-1-sources.jar")),
+        "{origin}"
+    );
+    assert_eq!(origin["entry"], "api/Same.java");
+    assert_eq!(
+        origin["binaryArchive"],
+        json!(project.url("lib/external-1.jar"))
+    );
+    assert_eq!(origin["decompiled"], false);
+    // 工程里的文件不是物化出来的
+    let none = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": url_a }));
+    assert_eq!(none, Value::Null);
+
     // 两份物化的源码都在编辑器里打开后，两个模块的跳转和各自的悬停互不干扰
     client.open(&ext_call, &ext_text);
 
@@ -2017,6 +2035,17 @@ classpath = [\"../lib/external-1.jar\"]
         "expected provider stub with int id(), got:\n{prov_text}"
     );
     assert_ne!(prov_stub, ext_stub);
+
+    // 桩代码的来源是 jar 里的类文件
+    let origin = client.request_raw("java-analyzer/sourceOrigin", json!({ "uri": prov_stub }));
+    assert_eq!(
+        origin["archive"],
+        json!(project.url("lib/provider-1.jar")),
+        "{origin}"
+    );
+    assert_eq!(origin["entry"], "api/Same.class");
+    assert_eq!(origin["binaryArchive"], Value::Null);
+    assert_eq!(origin["decompiled"], true);
 
     client.open(&prov_stub, &prov_text);
     client.open(&ext_stub, &ext_text);

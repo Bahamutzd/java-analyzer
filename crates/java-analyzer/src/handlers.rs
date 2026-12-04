@@ -1428,6 +1428,45 @@ pub fn will_rename_files(
 }
 
 /// `java-analyzer/classFile`：class 文件 → 可以打开的源码文件。
+/// `java-analyzer/sourceOrigin`：物化出来的库文件的来源归档和条目。
+pub fn source_origin(
+    snap: Snapshot,
+    params: lsp_ext::SourceOriginParams,
+) -> anyhow::Result<Option<lsp_ext::SourceOriginResult>> {
+    let Ok(path) = proto::url_to_path(&params.uri) else {
+        return Ok(None);
+    };
+    let Some(origin) = snap.libraries.origin(&path) else {
+        return Ok(None);
+    };
+    // 类路径里的 `../lib/x.jar` 之类按字面规整，客户端才能和自己的库列表比对；不解开符号链接
+    let url = |path: &std::path::Path| proto::path_to_url(&lexically_normal(path));
+    Ok(Some(lsp_ext::SourceOriginResult {
+        archive: url(&origin.archive)?,
+        entry: origin.entry,
+        binary_archive: origin.binary_archive.as_deref().map(url).transpose()?,
+        decompiled: origin.decompiled,
+    }))
+}
+
+/// 去掉路径里的 `.` 和 `..`（只按字面）。
+fn lexically_normal(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 pub fn class_file(
     snap: Snapshot,
     params: lsp_ext::ClassFileParams,

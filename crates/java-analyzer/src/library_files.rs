@@ -3,6 +3,8 @@
 //! 有源码包（sources jar、JDK 的 `src.zip`）时从里面解压对应的文件；
 //! 没有时写一份按签名生成的桩代码。结果放在缓存目录下，按容器路径和修改时间分目录，
 //! 因此 jar 更新后不会读到旧文件；桩代码还按生成器的版本分目录，生成规则变了之后会重新生成。
+//! 每个目录里的 `.origin.json` 记着这些文件来自哪个 jar / 源码包（见 [`LibraryFiles::origin`]），
+//! 编辑器重启后恢复的标签页也能查到来源。
 
 use std::{
     collections::hash_map::DefaultHasher,
@@ -15,6 +17,34 @@ use std::{
 
 use ide::Analysis;
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+/// 缓存目录（`src/<hash>`、`stubs/<hash>`）里记来源的文件。
+const ORIGIN_FILE: &str = ".origin.json";
+
+/// 一个缓存目录里的文件的来源。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DirOrigin {
+    /// 类所在的 jar / JDK 镜像 / 类目录
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binary: Option<PathBuf>,
+    /// 源码包（sources jar、JDK 的 `src.zip`）；桩代码目录在源码包下载好、桩被换成源码后才有
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sources: Option<PathBuf>,
+}
+
+/// 物化出来的文件的来源：归档和其中的条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceOrigin {
+    /// 文件内容所在的归档：源码包，没有源码时是类所在的 jar（或类目录）
+    pub archive: PathBuf,
+    /// 归档里的条目，例如 `java.base/java/util/ArrayList.java`、`org/demo/Bar.class`
+    pub entry: String,
+    /// `archive` 是源码包时，对应的二进制 jar
+    pub binary_archive: Option<PathBuf>,
+    /// 文件是生成的桩代码
+    pub decompiled: bool,
+}
 
 #[derive(PartialEq, Eq, Hash)]
 struct MaterializeKey {
@@ -67,16 +97,29 @@ fn fingerprint_salted(path: &Path, salt: &str) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// 从源码包里读出 `entry`（例如 `java/util/List.java`）。
+/// 源码包里 `entry`（例如 `java/util/List.java`）的条目名。
 /// JDK 9+ 的 `src.zip` 多一层模块目录（`java.base/java/util/List.java`），按后缀匹配。
+fn find_source_entry<R: Read + std::io::Seek>(
+    archive: &zip::ZipArchive<R>,
+    entry: &str,
+) -> Option<String> {
+    let suffix = format!("/{entry}");
+    archive
+        .file_names()
+        .find(|name| *name == entry || name.ends_with(&suffix))
+        .map(str::to_owned)
+}
+
+fn source_entry_name(archive_path: &Path, entry: &str) -> Option<String> {
+    let archive = zip::ZipArchive::new(fs::File::open(archive_path).ok()?).ok()?;
+    find_source_entry(&archive, entry)
+}
+
+/// 从源码包里读出 `entry`，条目名的匹配见 [`find_source_entry`]。
 fn read_source_entry(archive_path: &Path, entry: &str) -> Option<String> {
     let file = fs::File::open(archive_path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
-    let suffix = format!("/{entry}");
-    let name = archive
-        .file_names()
-        .find(|name| *name == entry || name.ends_with(&suffix))
-        .map(str::to_owned)?;
+    let name = find_source_entry(&archive, entry)?;
     let mut text = String::new();
     let mut zip_file = archive.by_name(&name).ok()?;
     let mut bytes = Vec::new();
@@ -146,7 +189,17 @@ impl LibraryFiles {
                 .cache_dir
                 .join("stubs")
                 .join(stub_fingerprint(jar, decompile));
+            let before = replaced.len();
             replace_stubs_in(&dir, sources, &mut replaced);
+            if replaced.len() > before {
+                write_origin(
+                    &dir,
+                    &DirOrigin {
+                        binary: Some(jar.to_path_buf()),
+                        sources: Some(sources.to_path_buf()),
+                    },
+                );
+            }
         }
         replaced
     }
@@ -163,6 +216,44 @@ impl LibraryFiles {
             .unwrap_or_else(|e| e.into_inner())
             .get(path)
             .cloned()
+    }
+
+    /// 物化出来的文件来自哪个归档的哪个条目；不是物化出来的文件、或者查不到来源时为 `None`。
+    pub fn origin(&self, path: &Path) -> Option<SourceOrigin> {
+        let relative = path.strip_prefix(&self.cache_dir).ok()?;
+        let mut parts = relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy());
+        let kind = parts.next()?;
+        let hash = parts.next()?;
+        let entry = parts.collect::<Vec<_>>().join("/");
+        if !matches!(kind.as_ref(), "src" | "stubs") || !entry.ends_with(".java") {
+            return None;
+        }
+        let dir = self.cache_dir.join(kind.as_ref()).join(hash.as_ref());
+        let origin = read_origin(&dir).or_else(|| {
+            // 这个版本之前生成、还没重新物化过的目录：只知道本次运行里记下的 jar
+            Some(DirOrigin {
+                binary: Some(self.container_of(path)?),
+                sources: None,
+            })
+        })?;
+        if let Some(sources) = &origin.sources {
+            if let Some(name) = source_entry_name(sources, &entry) {
+                return Some(SourceOrigin {
+                    archive: sources.clone(),
+                    entry: name,
+                    binary_archive: origin.binary,
+                    decompiled: false,
+                });
+            }
+        }
+        Some(SourceOrigin {
+            archive: origin.binary?,
+            entry: format!("{}.class", entry.strip_suffix(".java")?),
+            binary_archive: None,
+            decompiled: kind == "stubs",
+        })
     }
 
     /// 工程重新导入后类路径可能变了，之前的结论作废。
@@ -208,7 +299,8 @@ impl LibraryFiles {
         let mut result = None;
 
         if let Some(sources) = &info.sources {
-            let target = join_entry(self.cache_dir.join("src").join(fingerprint(sources)));
+            let dir = self.cache_dir.join("src").join(fingerprint(sources));
+            let target = join_entry(dir.clone());
             if target.is_file() {
                 result = Some(target);
             } else if let Some(text) = read_source_entry(sources, &entry) {
@@ -216,20 +308,40 @@ impl LibraryFiles {
                     result = Some(target);
                 }
             }
+            if result.is_some() {
+                write_origin(
+                    &dir,
+                    &DirOrigin {
+                        binary: info.container.clone(),
+                        sources: Some(sources.clone()),
+                    },
+                );
+            }
         }
         if result.is_none() {
             let jar = info.container.as_deref().unwrap_or(Path::new("unknown"));
-            let target = join_entry(
-                self.cache_dir
-                    .join("stubs")
-                    .join(stub_fingerprint(jar, decompile)),
-            );
+            let dir = self
+                .cache_dir
+                .join("stubs")
+                .join(stub_fingerprint(jar, decompile));
+            let target = join_entry(dir.clone());
             if target.is_file() {
                 result = Some(target);
             } else if let Some(text) = analysis.class_stub(binary_name, container, decompile)? {
                 if write_file(&target, &text) {
                     result = Some(target);
                 }
+            }
+            if result.is_some() && info.container.is_some() {
+                // 桩被换成源码之后目录里记着源码包，不要覆盖掉
+                let origin = read_origin(&dir).unwrap_or_default();
+                write_origin(
+                    &dir,
+                    &DirOrigin {
+                        binary: info.container.clone(),
+                        sources: origin.sources,
+                    },
+                );
             }
         }
 
@@ -270,6 +382,20 @@ fn replace_stubs_in(dir: &Path, sources: &Path, replaced: &mut Vec<PathBuf>) {
                 }
             }
         }
+    }
+}
+
+fn read_origin(dir: &Path) -> Option<DirOrigin> {
+    serde_json::from_str(&fs::read_to_string(dir.join(ORIGIN_FILE)).ok()?).ok()
+}
+
+/// 记下目录里的文件的来源；内容没变时不重写。
+fn write_origin(dir: &Path, origin: &DirOrigin) {
+    if read_origin(dir).as_ref() == Some(origin) {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string(origin) {
+        write_file(&dir.join(ORIGIN_FILE), &text);
     }
 }
 

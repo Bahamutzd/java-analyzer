@@ -516,6 +516,7 @@ impl GlobalState {
             .on::<req::CodeLensResolve>(Tier::Background, handlers::code_lens_resolve)
             .on::<lsp_ext::ClassFile>(Tier::Normal, handlers::class_file)
             .on::<lsp_ext::SpringBeanMarkers>(Tier::Background, handlers::spring_bean_markers)
+            .on::<lsp_ext::SourceOrigin>(Tier::Normal, handlers::source_origin)
             .on::<lsp_ext::ExtractInterfaceInfo>(Tier::Normal, handlers::extract_interface_info)
             .on::<lsp_ext::ExtractInterface>(Tier::Normal, handlers::extract_interface)
             .finish();
