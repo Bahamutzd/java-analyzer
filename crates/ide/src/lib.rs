@@ -738,7 +738,7 @@ impl Analysis {
         &self,
         position: FilePosition,
         name: &str,
-        package: &str,
+        package: Option<&str>,
         members: &[String],
     ) -> Cancellable<Result<SourceChange, Vec<RefactorProblem>>> {
         self.with_db(|db| assists::extract_interface_edit(db, position, name, package, members))

@@ -120,7 +120,8 @@ pub struct ExtractInterfaceInfoParams {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtractInterfaceInfoResult {
-    pub class_name: String,
+    /// 建议的接口名
+    pub interface_name: String,
     pub members: Vec<ExtractInterfaceMember>,
     /// 可以放置新接口的包，当前包排在最前。
     pub packages: Vec<String>,
@@ -133,7 +134,7 @@ pub struct ExtractInterfaceMember {
     pub type_name: String,
     /// 方法的参数类型。
     pub parameters: Option<Vec<String>>,
-    /// Info 返回、Edit 原样传回的成员标识。
+    /// Info 返回、Edit 原样传回的成员标识：方法名加形参类型，如 `put(String,int)`。
     pub handle_identifier: String,
 }
 
@@ -143,8 +144,9 @@ pub struct ExtractInterfaceParams {
     pub text_document: TextDocumentIdentifier,
     pub position: Position,
     pub name: String,
+    /// 不设置时为类所在的包；目前也只能是这个包
     #[serde(default)]
-    pub package: String,
+    pub package: Option<String>,
     /// 空表示全部成员。
     #[serde(default)]
     pub members: Vec<String>,

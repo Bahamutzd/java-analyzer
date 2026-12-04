@@ -17,7 +17,7 @@ use syntax::{
 use super::{indent_in, Assist, AssistCtx, AssistKind};
 use crate::{FilePosition, SourceChange};
 
-/// 对话框里的一行成员。`handle` 原样从 Info 传回 Edit。
+/// 对话框里的一行成员。`handle` 是方法名加形参类型（`put(String,int)`），原样从 Info 传回 Edit。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractInterfaceMember {
     pub name: String,
@@ -31,7 +31,8 @@ pub struct ExtractInterfaceMember {
 /// Info 的结果：对话框需要的最小信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractInterfaceInfo {
-    pub class_name: String,
+    /// 建议的接口名
+    pub interface_name: String,
     pub members: Vec<ExtractInterfaceMember>,
     pub packages: Vec<String>,
 }
@@ -135,21 +136,30 @@ fn extract(text: &str, method: &ast::MethodDecl) -> Option<Extracted> {
     signature.push(';');
     lines.push(signature);
 
+    let parameters: Vec<String> = params
+        .params()
+        .map(|p| {
+            p.ty()
+                .map(|t| t.syntax().text().to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    // 名字加形参类型：同一个类里唯一，两步之间文档改动了也不会指向别的方法
+    let handle = format!(
+        "{}({})",
+        name.text(),
+        parameters
+            .iter()
+            .map(|t| t.split_whitespace().collect::<String>())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     Some(Extracted {
         member: ExtractInterfaceMember {
             name: name.text().to_string(),
             type_name,
-            parameters: Some(
-                params
-                    .params()
-                    .map(|p| {
-                        p.ty()
-                            .map(|t| t.syntax().text().to_string())
-                            .unwrap_or_default()
-                    })
-                    .collect(),
-            ),
-            handle: usize::from(override_at).to_string(),
+            parameters: Some(parameters),
+            handle,
         },
         lines,
         override_at,
@@ -159,19 +169,11 @@ fn extract(text: &str, method: &ast::MethodDecl) -> Option<Extracted> {
 
 /// 标识符 `name` 是否作为一个完整的词出现在 `text` 里。
 fn mentions(text: &str, name: &str) -> bool {
-    let is_ident = |c: char| c.is_alphabetic() || c.is_alphanumeric() || c == '_' || c == '$';
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     text.match_indices(name).any(|(i, _)| {
         !text[..i].chars().next_back().is_some_and(is_ident)
             && !text[i + name.len()..].chars().next().is_some_and(is_ident)
     })
-}
-
-fn valid_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
-        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
 }
 
 struct Candidate {
@@ -250,19 +252,41 @@ fn candidate(ctx: &AssistCtx<'_>) -> Option<Candidate> {
     })
 }
 
+fn error(message: String) -> RefactorProblem {
+    RefactorProblem {
+        severity: RefactorSeverity::Error,
+        message,
+    }
+}
+
+/// 新接口和类在同一个包、同一个目录里。
 fn build(
     db: &dyn Db,
     candidate: &Candidate,
     name: &str,
-    package: &str,
     handles: &[String],
 ) -> Result<SourceChange, Vec<RefactorProblem>> {
+    let package = candidate.package.as_str();
     let mut problems = Vec::new();
-    if !valid_identifier(name) {
-        problems.push(RefactorProblem {
-            severity: RefactorSeverity::Error,
-            message: format!("`{name}` is not a valid Java identifier"),
-        });
+    if !crate::rename::is_valid_identifier(name) {
+        problems.push(error(base_db::tr!(
+            "`{0}` 不是合法的 Java 标识符",
+            "`{0}` is not a valid Java identifier",
+            name
+        )));
+    }
+    for handle in handles {
+        if !candidate
+            .extracted
+            .iter()
+            .any(|item| &item.member.handle == handle)
+        {
+            problems.push(error(base_db::tr!(
+                "方法 `{0}` 已经不能提取（文件可能改过了）",
+                "Method `{0}` can no longer be extracted (the file may have changed)",
+                handle
+            )));
+        }
     }
     let selected: Vec<&Extracted> = if handles.is_empty() {
         candidate.extracted.iter().collect()
@@ -274,10 +298,10 @@ fn build(
             .collect()
     };
     if selected.is_empty() {
-        problems.push(RefactorProblem {
-            severity: RefactorSeverity::Error,
-            message: "Select at least one method to extract".to_owned(),
-        });
+        problems.push(error(base_db::tr!(
+            "至少选择一个方法",
+            "Select at least one method to extract"
+        )));
     }
     let binary = if package.is_empty() {
         name.to_owned()
@@ -285,10 +309,11 @@ fn build(
         format!("{}/{name}", package.replace('.', "/"))
     };
     if hir::lookup_class(db, &binary).is_some() {
-        problems.push(RefactorProblem {
-            severity: RefactorSeverity::Error,
-            message: format!("`{name}` already exists on the class path"),
-        });
+        problems.push(error(base_db::tr!(
+            "`{0}` 已经存在",
+            "`{0}` already exists",
+            name
+        )));
     }
     if !problems.is_empty() {
         return Err(problems);
@@ -378,10 +403,10 @@ fn build(
                     Some((end, format!(" implements {implemented}")))
                 });
             let Some((at, text)) = anchor else {
-                return Err(vec![RefactorProblem {
-                    severity: RefactorSeverity::Error,
-                    message: "Cannot add an `implements` clause to this declaration".to_owned(),
-                }]);
+                return Err(vec![error(base_db::tr!(
+                    "无法给这个声明加上 `implements`",
+                    "Cannot add an `implements` clause to this declaration"
+                ))]);
             };
             edits.push(TextEdit::insert(at, text));
         }
@@ -405,7 +430,7 @@ pub(super) fn extract_interface(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(candidate) = candidate(ctx) else {
         return;
     };
-    let Ok(change) = build(ctx.db, &candidate, &candidate.name, &candidate.package, &[]) else {
+    let Ok(change) = build(ctx.db, &candidate, &candidate.name, &[]) else {
         return;
     };
     out.push(Assist {
@@ -443,7 +468,7 @@ pub(crate) fn extract_interface_info(
     let ctx = ctx_at(db, position)?;
     let candidate = candidate(&ctx)?;
     Some(ExtractInterfaceInfo {
-        class_name: candidate.name,
+        interface_name: candidate.name,
         members: candidate
             .extracted
             .iter()
@@ -453,25 +478,30 @@ pub(crate) fn extract_interface_info(
     })
 }
 
-/// 按对话框的选择重新计算编辑；不依赖 Info 是否被调用过。
+/// 按对话框的选择重新计算编辑；不依赖 Info 是否被调用过。`package` 为 `None` 时用类所在的包，
+/// 目前只能是这个包。
 pub(crate) fn extract_interface_edit(
     db: &dyn Db,
     position: FilePosition,
     name: &str,
-    package: &str,
+    package: Option<&str>,
     members: &[String],
 ) -> Result<SourceChange, Vec<RefactorProblem>> {
-    let Some(ctx) = ctx_at(db, position) else {
-        return Err(vec![RefactorProblem {
-            severity: RefactorSeverity::Error,
-            message: "Place the caret on a top-level class, enum or record".to_owned(),
-        }]);
-    };
-    let Some(candidate) = candidate(&ctx) else {
-        return Err(vec![RefactorProblem {
-            severity: RefactorSeverity::Error,
-            message: "Place the caret on a top-level class, enum or record".to_owned(),
-        }]);
-    };
-    build(db, &candidate, name, package, members)
+    let candidate = ctx_at(db, position)
+        .and_then(|ctx| candidate(&ctx))
+        .ok_or_else(|| {
+            vec![error(base_db::tr!(
+                "光标要放在顶层类、枚举或记录的名字上",
+                "Place the caret on the name of a top-level class, enum or record"
+            ))]
+        })?;
+    if let Some(package) = package.filter(|p| *p != candidate.package) {
+        return Err(vec![error(base_db::tr!(
+            "目前只能把接口提取到类所在的包 `{0}`，不能提取到 `{1}`",
+            "The interface can only be extracted into the class's own package `{0}`, not `{1}`",
+            candidate.package,
+            package
+        ))]);
+    }
+    build(db, &candidate, name, members)
 }

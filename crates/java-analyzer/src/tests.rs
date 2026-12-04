@@ -2208,13 +2208,14 @@ fn extract_interface_info_and_edit() {
         "java-analyzer/extractInterfaceInfo",
         json!({ "textDocument": { "uri": url }, "position": position }),
     );
-    assert_eq!(info["className"], "Main");
+    assert_eq!(info["interfaceName"], "Main");
     assert_eq!(info["packages"], json!(["app"]));
     let members = info["members"].as_array().unwrap();
     assert_eq!(members.len(), 2);
     assert_eq!(members[0]["name"], "hello");
     assert_eq!(members[0]["typeName"], "void");
     assert_eq!(members[0]["parameters"], json!([]));
+    assert_eq!(members[0]["handleIdentifier"], "hello()");
     let handle = members[0]["handleIdentifier"].as_str().unwrap().to_owned();
 
     let result = client.request_raw(
@@ -2263,5 +2264,45 @@ fn extract_interface_info_and_edit() {
     );
     assert_eq!(conflict["edit"], Value::Null);
     assert_eq!(conflict["problems"][0]["severity"], "error");
+
+    // 不传 package 时用类所在的包；别的包、关键字、已经不存在的方法都只返回问题
+    let request = |client: &mut Client, extra: Value| {
+        let mut params =
+            json!({ "textDocument": { "uri": url }, "position": position, "name": "Main" });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        client.request_raw("java-analyzer/extractInterface", params)
+    };
+    let default_package = request(&mut client, json!({}));
+    assert_eq!(default_package["problems"], json!([]));
+    assert!(default_package["edit"]["documentChanges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["edits"][0]["newText"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("package app;\n"))));
+    for extra in [
+        json!({ "package": "other" }),
+        json!({ "name": "class" }),
+        json!({ "members": ["gone()"] }),
+    ] {
+        let result = request(&mut client, extra.clone());
+        assert_eq!(result["edit"], Value::Null, "{extra}");
+        assert_eq!(result["problems"][0]["severity"], "error", "{extra}");
+    }
+    client.shutdown();
+
+    // 客户端不能在编辑里建文件时不给编辑
+    let mut client = Client::start(&project.root, json!({}));
+    client.open(&url, &text);
+    let result = client.request_raw(
+        "java-analyzer/extractInterface",
+        json!({ "textDocument": { "uri": url }, "position": position, "name": "Main" }),
+    );
+    assert_eq!(result["edit"], Value::Null);
+    assert_eq!(result["problems"][0]["severity"], "error");
     client.shutdown();
 }

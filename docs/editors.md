@@ -362,15 +362,16 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 ```jsonc
 // 参数：光标放在顶层类、枚举或记录的名字上
 { "textDocument": { "uri": "file:///w/src/app/MainImpl.java" }, "position": { "line": 1, "character": 16 } }
-// 结果：候选接口名、可以提取的方法（handleIdentifier 原样传回）、可以放置接口的包
+// 结果：建议的接口名、可以提取的方法（handleIdentifier 是方法名加形参类型，原样传回）、可以放置接口的包
 {
-  "className": "Main",
-  "members": [{ "name": "hello", "typeName": "void", "parameters": [], "handleIdentifier": "32" }],
+  "interfaceName": "Main",
+  "members": [{ "name": "hello", "typeName": "void", "parameters": [], "handleIdentifier": "hello()" }],
   "packages": ["app"]
 }
 ```
 
-`Edit` 的参数是上面的光标加上 `name`、`package` 和选中的 `members`（空数组表示全部）：
+`Edit` 的参数是上面的光标加上 `name`、`package` 和选中的 `members`（空数组表示全部）。`package`
+可以省略，表示类所在的包；目前接口只能放在这个包里，传别的包会得到一个 error：
 
 ```jsonc
 {
@@ -378,13 +379,13 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
   "position": { "line": 1, "character": 16 },
   "name": "Main",
   "package": "app",
-  "members": ["32"]
+  "members": ["hello()"]
 }
 ```
 
 结果里的 `edit` 是普通的 LSP `WorkspaceEdit`，新接口用 `CreateFile` 加随后的
 `TextDocumentEdit` 表示（客户端需要在 `capabilities.workspace.workspaceEdit.resourceOperations`
-里声明 `create`）。`problems` 里的 `severity` 是 `error` 或 `warning`，可选的 `location`
+里声明 `create`，没有声明时只返回一个 error）。`problems` 里的 `severity` 是 `error` 或 `warning`，可选的 `location`
 指向冲突代码。只有问题使重构完全不可行时 `edit` 才是 `null`；文档在两步之间被改动时，
 客户端应重新调用 `Edit`。
 

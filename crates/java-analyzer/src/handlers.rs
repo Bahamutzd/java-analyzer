@@ -1545,7 +1545,7 @@ pub fn extract_interface_info(
         return Ok(None);
     };
     Ok(Some(lsp_ext::ExtractInterfaceInfoResult {
-        class_name: info.class_name,
+        interface_name: info.interface_name,
         members: info
             .members
             .into_iter()
@@ -1572,10 +1572,25 @@ pub fn extract_interface(
             position: params.position,
         },
     )?;
+    // 新接口是一个新文件：客户端不支持在 `WorkspaceEdit` 里建文件时，只会改了类而没有接口
+    if !snap.config.create_file_ops {
+        return Ok(lsp_ext::ExtractInterfaceResult {
+            edit: None,
+            problems: vec![lsp_ext::RefactorProblem {
+                severity: lsp_ext::RefactorSeverity::Error,
+                message: base_db::trs!(
+                    "客户端不支持在编辑里新建文件（workspaceEdit.resourceOperations 里没有 create）",
+                    "The client cannot create files in a workspace edit (no `create` in workspaceEdit.resourceOperations)"
+                )
+                .to_owned(),
+                location: None,
+            }],
+        });
+    }
     match snap.analysis.extract_interface_edit(
         position,
         &params.name,
-        &params.package,
+        params.package.as_deref(),
         &params.members,
     )? {
         Ok(change) => Ok(lsp_ext::ExtractInterfaceResult {
