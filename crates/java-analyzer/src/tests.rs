@@ -668,6 +668,47 @@ fn maven_project_layout_is_recognized() {
     client.shutdown();
 }
 
+/// 工作区根目录的 POM 只聚合了一部分子目录：旁边没列进 reactor 的独立 Maven 工程也要导入，
+/// 否则那个工程里的类跳不过去（根 POM 旁边摆着几个独立工程的历史仓库里很常见）。
+#[test]
+fn maven_subproject_beside_the_reactor_root_is_imported() {
+    let aggregator = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>g</groupId>\n  <artifactId>root</artifactId>\n  <version>1</version>\n  <packaging>pom</packaging>\n  <modules>\n    <module>lib</module>\n  </modules>\n</project>\n";
+    let subproject = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>other</groupId>\n  <artifactId>extra</artifactId>\n  <version>1</version>\n</project>\n";
+    let project = TempProject::new(&[
+        ("pom.xml", aggregator),
+        ("lib/pom.xml", subproject),
+        ("extra/pom.xml", subproject),
+        ("extra/src/main/java/app/Greeter.java", GREETER),
+        ("extra/src/main/java/app/Main.java", MAIN),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("extra/src/main/java/app/Main.java");
+    client.open(&url, MAIN);
+
+    // 目标文件从没打开过：能跳过去说明 `extra` 作为工程导入了，它的源码根落到了模块上
+    let params = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(MAIN, "Greeter greeter", 0, 1),
+    });
+    let mut found = Value::Null;
+    for () in polling() {
+        found = client.request_raw("textDocument/definition", params.clone());
+        if found
+            .as_array()
+            .is_some_and(|locations| !locations.is_empty())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        found[0]["uri"],
+        json!(project.url("extra/src/main/java/app/Greeter.java")),
+        "{found}"
+    );
+    client.shutdown();
+}
+
 /// 声明了 GBK 编码的模块：没打开的 GBK 源文件按 GBK 解码，按 UTF-8 存的文件照样按 UTF-8 读，
 /// 位置和编辑器里看到的一致。
 #[test]

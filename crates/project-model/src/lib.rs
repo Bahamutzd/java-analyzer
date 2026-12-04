@@ -659,31 +659,60 @@ fn load_root(root: &Path, options: &LoadOptions) -> LoadedProject {
     }
 }
 
-/// 只在没有构建文件或显式配置的目录里查找子工程；找到一个根就交给它自己的导入器处理。
-fn discover_build_roots(dir: &Path, depth: usize, roots: &mut Vec<PathBuf>) {
-    if dir.join(CONFIG_FILE_NAME).is_file()
-        || dir.join("pom.xml").is_file()
-        || gradle::is_gradle_root(dir)
-    {
+/// 在目录树里查找工程根；找到的根交给它自己的导入器处理。
+///
+/// `workspace_root` 是用户/客户端明确打开的目录：它自己就是个 Maven 聚合器时，reactor 里
+/// `<modules>` 没列进来的子目录也要接着找。根 POM 只聚合一部分目录、旁边还放着几个独立工程
+/// （各自一个 `pom.xml`）的仓库很常见，不把它们也当成根，那些目录里的源码就不属于任何模块，
+/// 跨文件跳转、查找引用全都没有结果。其他情况下找到根就停下：下层的工程由它自己的导入器负责。
+fn discover_build_roots(dir: &Path, depth: usize, workspace_root: bool, roots: &mut Vec<PathBuf>) {
+    let manual = dir.join(CONFIG_FILE_NAME).is_file();
+    let gradle = gradle::is_gradle_root(dir);
+    let maven = !manual && !gradle && dir.join("pom.xml").is_file();
+    if manual || gradle || maven {
         roots.push(dir.to_path_buf());
-        return;
+        // 手动配置自己列出了模块，Gradle 的导入器自己遍历 `settings.gradle` 里的子工程
+        // （把子工程的 `build.gradle` 再当成根会重复导入、还要给每个子工程跑一次 Gradle）：
+        // 这两种根都不再向下找。
+        if !(workspace_root && maven) {
+            return;
+        }
     }
     if depth == 0 {
         return;
     }
+    // 已经跟着根工程导入的 reactor 模块，不能再当成独立的根
+    let covered = if maven {
+        maven::reactor_module_dirs(dir)
+    } else {
+        Vec::new()
+    };
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || matches!(name.as_ref(), "target" | "build" | "node_modules") {
+        // `src` 里的 `pom.xml` 是测试用的工程夹具，不当工程导入
+        if name.starts_with('.')
+            || matches!(name.as_ref(), "target" | "build" | "node_modules" | "src")
+        {
             continue;
         }
         // 不跟随符号链接，避免扫描工作区之外的目录。
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            discover_build_roots(&entry.path(), depth - 1, roots);
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
         }
+        let path = entry.path();
+        // 根工程 reactor 里的模块目录跳过去：它的 pom 已经跟着根工程导入了
+        if !covered.is_empty()
+            && covered
+                .iter()
+                .any(|module| *module == canonicalize(&path).unwrap_or_else(|_| path.clone()))
+        {
+            continue;
+        }
+        discover_build_roots(&path, depth - 1, false, roots);
     }
 }
 
@@ -699,7 +728,7 @@ pub fn load_projects(roots: &[PathBuf], options: &LoadOptions) -> LoadedProject 
     for root in roots {
         let mut discovered = Vec::new();
         // shortcut: 只找四层目录以内的工程，更深的工程需要显式打开。
-        discover_build_roots(root, 4, &mut discovered);
+        discover_build_roots(root, 4, true, &mut discovered);
         if discovered.is_empty() {
             discovered.push(root.clone());
         }
@@ -1630,6 +1659,65 @@ mod tests {
         assert_eq!(manual.kind, ProjectKind::Manual);
         assert_eq!(manual.graph.modules.len(), 1);
         assert_eq!(manual.graph.modules[0].name, "manual");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 工作区根目录自己是个 Maven 聚合器、但只聚合了一部分子目录：旁边没列进 reactor 的独立
+    /// 工程也要当成根导入，否则那里的源码属于不了任何模块，跨文件跳转、查找引用都没有结果。
+    #[test]
+    fn discovers_independent_projects_beside_a_reactor_root() {
+        let dir = std::env::temp_dir().join(format!("ja-reactor-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let pom = |group: &str, artifact: &str, body: &str| {
+            format!(
+                "<project><groupId>{group}</groupId><artifactId>{artifact}</artifactId>\
+                 <version>1</version>{body}</project>"
+            )
+        };
+        write(
+            "pom.xml",
+            &pom(
+                "ja.test.aggregator",
+                "aggregator",
+                "<packaging>pom</packaging><modules><module>app</module></modules>",
+            ),
+        );
+        write("app/pom.xml", &pom("ja.test.aggregator", "app", ""));
+        // 没列进 reactor 的独立工程：源码要能跳转，自己的依赖照常解析
+        write("extra/pom.xml", &pom("ja.test.extra", "extra", ""));
+        write("extra/src/main/java/Extra.java", "class Extra {}\n");
+        // `src` 里的 pom.xml 是测试夹具，不当工程导入
+        write(
+            "src/test/resources/fixture/pom.xml",
+            &pom("ja.test.fixture", "fixture", ""),
+        );
+        let options = LoadOptions {
+            maven_use_cli: false,
+            gradle_allow_run: false,
+            ..LoadOptions::default()
+        };
+        let loaded = load_projects(std::slice::from_ref(&dir), &options);
+        assert_eq!(loaded.kind, ProjectKind::Maven);
+        let mut names: Vec<String> = loaded
+            .graph
+            .modules
+            .iter()
+            .map(|m| m.name.clone())
+            .collect();
+        names.sort();
+        // aggregator（根目录自己）和它的模块 `app`，加上旁边独立的 `extra`
+        assert_eq!(names, ["aggregator", "app", "extra"]);
+        assert!(loaded.build_files.contains(&dir.join("extra/pom.xml")));
+        // `extra` 的源码根进了工程图：文件才能落到模块上，跳转才有目标
+        assert!(loaded
+            .graph
+            .all_source_roots()
+            .contains(&dir.join("extra/src/main/java")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

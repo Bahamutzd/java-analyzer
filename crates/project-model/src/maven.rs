@@ -1764,6 +1764,23 @@ fn maven_scope_rank(scope: Scope) -> u8 {
     }
 }
 
+/// 根 POM 的 reactor 里（含嵌套模块）各个模块的目录。
+///
+/// 工作区根目录自己是个 Maven 聚合器时，只有这里列出来的目录会跟着根工程一起导入；
+/// 没列进来的子目录要当成独立的工程去导入（见 `discover_build_roots`）。
+pub(crate) fn reactor_module_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut poms = Vec::new();
+    collect_reactor(&root.join("pom.xml"), &mut poms);
+    let mut dirs: Vec<PathBuf> = poms
+        .iter()
+        .filter_map(|pom| pom.parent())
+        .map(|dir| crate::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
 /// 收集 reactor 里所有模块的 pom.xml（根在前）。
 fn collect_reactor(pom_path: &Path, out: &mut Vec<PathBuf>) {
     if out.iter().any(|p| p == pom_path) || out.len() > 2000 {
