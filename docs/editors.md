@@ -523,7 +523,8 @@ lambda、文档注释里的 `@param` 和 `{@link}` / `{@linkplain}` 引用。方
 上移一个会移动方法体的方法时，它用到的本类字段/方法会递归地一起上移；用到中间类的成员时
 返回 error。上移到接口、或者 `makeAbstract` 为 true 时，目标里生成抽象声明，原方法的实现留在
 子类。下移把成员复制到每个直接子类并从基类删除；`makeAbstract` 为 true 时基类保留抽象声明
-并把类改成 abstract。
+并把类改成 abstract。下移后编译不过的用法（通过基类类型的变量访问、基类里剩下的成员使用它）
+各返回一条带 `location` 的 warning，`edit` 照常返回。
 
 ## 调试（Debug Adapter Protocol）
 

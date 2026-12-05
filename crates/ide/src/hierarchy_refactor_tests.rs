@@ -105,7 +105,9 @@ class Cat extends Animal {}
         id: "method:describe()".to_owned(),
         make_abstract: false,
     };
-    let change = crate::hierarchy_refactor::push_down_edit(&fx.db, at, &[choice]).unwrap();
+    let (change, warnings) =
+        crate::hierarchy_refactor::push_down_edit(&fx.db, at, &[choice]).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
     let files = apply(&fx, &change);
     let all = text(&files, "/Main.java");
     let base = all.split("class Dog").next().unwrap_or("");
@@ -114,6 +116,58 @@ class Cat extends Animal {}
         all.matches("String describe() { return name; }").count(),
         2,
         "{all}"
+    );
+}
+
+#[test]
+fn push_down_warns_about_uses_that_no_longer_compile() {
+    let fx = fixture(
+        r#"
+class Animal {
+    int legs;
+    String describe() { return "legs: " + legs; }
+    String summary() { return describe(); }
+}
+class Dog extends Animal {
+    String own() { return describe() + this.describe() + super.describe(); }
+}
+class Puppy extends Dog {
+    String again() { return describe(); }
+}
+class Cat extends Animal {}
+class Zoo {
+    String show(Animal a, Dog d) { return a.describe() + d.describe(); }
+}
+"#,
+    );
+    let at = position_with(&fx, "Animal");
+    let choices = [
+        crate::HierarchyChoice {
+            id: "method:describe()".to_owned(),
+            make_abstract: false,
+        },
+        crate::HierarchyChoice {
+            id: "field:legs".to_owned(),
+            make_abstract: false,
+        },
+    ];
+    let (_, warnings) = crate::hierarchy_refactor::push_down_edit(&fx.db, at, &choices).unwrap();
+    let text = fx.files[0].source.text(&fx.db).to_string();
+    let line_of = |w: &crate::HierarchyWarning| {
+        let start = usize::from(w.location.range.start());
+        text[..start].lines().last().unwrap_or("").trim().to_owned()
+    };
+    // `summary()` left in the base and `a.describe()` (static type Animal) break. The calls inside
+    // Dog and Puppy, through a `Dog` variable, and `legs` inside the moved method keep compiling.
+    let mut lines: Vec<String> = warnings.iter().map(line_of).collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "String show(Animal a, Dog d) { return a.",
+            "String summary() { return"
+        ],
+        "{warnings:?}"
     );
 }
 
@@ -134,7 +188,9 @@ class Cat extends Animal {}
         id: "method:describe()".to_owned(),
         make_abstract: true,
     };
-    let change = crate::hierarchy_refactor::push_down_edit(&fx.db, at, &[choice]).unwrap();
+    let (change, warnings) =
+        crate::hierarchy_refactor::push_down_edit(&fx.db, at, &[choice]).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
     let files = apply(&fx, &change);
     let all = text(&files, "/Main.java");
     assert!(all.contains("abstract class Animal"), "{all}");
@@ -215,7 +271,7 @@ class Dog extends Middle {
     };
     let error = crate::hierarchy_refactor::pull_up_edit(&fx.db, at, "Root", &[choice]).unwrap_err();
     assert!(
-        error.iter().any(|message| message.contains("intermediate")),
+        error.iter().any(|message| message.contains("`middle`")),
         "{error:?}"
     );
 }

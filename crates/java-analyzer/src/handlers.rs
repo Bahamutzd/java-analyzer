@@ -1800,13 +1800,32 @@ fn hierarchy_choices(params: &lsp_ext::HierarchyEditParams) -> Vec<ide::Hierarch
 
 fn hierarchy_result(
     snap: &Snapshot,
-    result: Result<ide::SourceChange, Vec<String>>,
+    result: Result<ide::HierarchyEdit, Vec<String>>,
 ) -> anyhow::Result<lsp_ext::HierarchyResult> {
     match result {
-        Ok(change) if !change.is_empty() => Ok(lsp_ext::HierarchyResult {
-            edit: Some(proto::workspace_edit(snap, &change)?),
-            problems: Vec::new(),
-        }),
+        Ok((change, warnings)) if !change.is_empty() => {
+            let mut problems = Vec::new();
+            for warning in warnings {
+                let location = match snap.url(warning.location.file_id) {
+                    Some(uri) => Some(lsp::Location {
+                        uri,
+                        range: snap
+                            .doc(warning.location.file_id)?
+                            .range(warning.location.range),
+                    }),
+                    None => None,
+                };
+                problems.push(lsp_ext::RefactorProblem {
+                    severity: lsp_ext::RefactorSeverity::Warning,
+                    message: warning.message,
+                    location,
+                });
+            }
+            Ok(lsp_ext::HierarchyResult {
+                edit: Some(proto::workspace_edit(snap, &change)?),
+                problems,
+            })
+        }
         Ok(_) => Ok(hierarchy_error(base_db::trs!(
             "没有可以移动的成员",
             "No members can be moved"
@@ -1869,7 +1888,8 @@ pub fn pull_up(
     };
     let result = snap
         .analysis
-        .pull_up(position, &target, &hierarchy_choices(&params))?;
+        .pull_up(position, &target, &hierarchy_choices(&params))?
+        .map(|change| (change, Vec::new()));
     hierarchy_result(&snap, result)
 }
 

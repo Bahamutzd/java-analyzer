@@ -77,7 +77,8 @@ pub use crate::{
     formatting::{BlankLineOptions, BraceStyle, FormatOptions, SpacingOptions},
     hierarchy::CallItem,
     hierarchy_refactor::{
-        HierarchyChoice, HierarchyInfo, HierarchyMember, HierarchyMemberKind, HierarchyTarget,
+        HierarchyChoice, HierarchyEdit, HierarchyInfo, HierarchyMember, HierarchyMemberKind,
+        HierarchyTarget, HierarchyWarning,
     },
     highlight::{HlMods, HlRange, HlTag},
     hover::HoverResult,
@@ -741,7 +742,7 @@ impl Analysis {
         &self,
         position: FilePosition,
         members: &[HierarchyChoice],
-    ) -> Cancellable<Result<SourceChange, Vec<String>>> {
+    ) -> Cancellable<Result<HierarchyEdit, Vec<String>>> {
         self.with_db(|db| hierarchy_refactor::push_down_edit(db, position, members))
     }
 

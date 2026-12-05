@@ -20,7 +20,7 @@ use syntax::{
     SyntaxKind, TextRange, TextSize,
 };
 
-use crate::{rename::SourceChange, FilePosition};
+use crate::{rename::SourceChange, FilePosition, FileRange};
 
 /// One movable member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +67,16 @@ pub struct HierarchyChoice {
     pub id: String,
     pub make_abstract: bool,
 }
+
+/// A use that the refactoring leaves broken; the edit is still returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HierarchyWarning {
+    pub message: String,
+    pub location: FileRange,
+}
+
+/// A pull up / push down edit and the uses it leaves broken.
+pub type HierarchyEdit = (SourceChange, Vec<HierarchyWarning>);
 
 /// One direct member of the class being refactored.
 #[derive(Debug, Clone)]
@@ -725,13 +735,15 @@ fn dependencies_of(
             if dependency.kind == HierarchyMemberKind::Field
                 && target_has_field(db, target, &dependency)
             {
-                return Err(format!(
+                return Err(base_db::tr!(
+                    "目标类已经声明了字段 `{}`",
                     "The destination already declares the field `{}`",
                     dependency.name
                 ));
             }
             if intermediate_has_member(db, source.class, target, &dependency) {
-                return Err(format!(
+                return Err(base_db::tr!(
+                    "这个类和目标类之间的类已经声明了 `{}`",
                     "A class between this class and the destination already declares `{}`",
                     dependency.label
                 ));
@@ -739,7 +751,8 @@ fn dependencies_of(
             result.push(dependency);
         } else if let Some(class) = definition.container_class() {
             if class == source.class {
-                return Err(format!(
+                return Err(base_db::tr!(
+                    "成员用到了 `{}`，它不能自动移动",
                     "The member uses `{}`, which cannot be moved automatically",
                     definition
                         .source(db)
@@ -757,8 +770,7 @@ fn dependencies_of(
                 ));
             }
             if class != target && class != source.class && hir::is_subclass_of(db, class, target) {
-                return Err(format!(
-                    "The member uses `{}`, which is declared in an intermediate class; pull that member up first",
+                return Err(base_db::tr!("成员用到了中间类里声明的 `{}`，请先把它上移", "The member uses `{}`, which is declared in an intermediate class; pull that member up first",
                     definition
                         .source(db)
                         .and_then(|source| {
@@ -895,22 +907,36 @@ pub(crate) fn pull_up_edit(
     destination: &str,
     choices: &[HierarchyChoice],
 ) -> Result<SourceChange, Vec<String>> {
-    let source = class_at(db, position).ok_or_else(|| fail("No class at the caret"))?;
+    let source = class_at(db, position)
+        .ok_or_else(|| fail(base_db::trs!("光标处没有类", "No class at the caret")))?;
     let target_class = hir::all_supers(db, source.class)
         .iter()
         .copied()
         .find(|class| target_id(db, *class) == destination)
-        .ok_or_else(|| fail("The destination is not a supertype of this class"))?;
-    let target =
-        class_source(db, target_class).ok_or_else(|| fail("The destination has no source file"))?;
-    let target_data =
-        class_data(db, target_class).ok_or_else(|| fail("The destination is not a class"))?;
+        .ok_or_else(|| {
+            fail(base_db::trs!(
+                "目标不是这个类的父类型",
+                "The destination is not a supertype of this class"
+            ))
+        })?;
+    let target = class_source(db, target_class).ok_or_else(|| {
+        fail(base_db::trs!(
+            "目标类没有源文件",
+            "The destination has no source file"
+        ))
+    })?;
+    let target_data = class_data(db, target_class).ok_or_else(|| {
+        fail(base_db::trs!(
+            "目标不是类",
+            "The destination is not a class"
+        ))
+    })?;
     let interface = target_data.is_interface();
     let sema = Semantics::new(db);
     let body = source
         .decl
         .body()
-        .ok_or_else(|| fail("The class has no body"))?;
+        .ok_or_else(|| fail(base_db::trs!("类没有类体", "The class has no body")))?;
     let members = direct_members(&sema, source.file, &body);
     let by_id: rustc_hash::FxHashMap<&str, &Member> = members
         .iter()
@@ -919,41 +945,53 @@ pub(crate) fn pull_up_edit(
 
     let mut requested: Vec<(Member, bool)> = Vec::new();
     for choice in choices {
-        let member = by_id
-            .get(choice.id.as_str())
-            .ok_or_else(|| fail(format!("Unknown member `{}`", choice.id)))?;
+        let member = by_id.get(choice.id.as_str()).ok_or_else(|| {
+            fail(base_db::tr!(
+                "未知的成员 `{}`",
+                "Unknown member `{}`",
+                choice.id
+            ))
+        })?;
         if member.kind == HierarchyMemberKind::Field && interface {
-            return Err(fail(format!(
+            return Err(fail(base_db::tr!(
+                "字段 `{}` 不能上移到接口",
                 "The field `{}` cannot be pulled up to an interface",
                 member.name
             )));
         }
         if member.kind != HierarchyMemberKind::Method && choice.make_abstract {
-            return Err(fail("Only methods can be abstract"));
+            return Err(fail(base_db::trs!(
+                "只有方法可以声明为抽象",
+                "Only methods can be abstract"
+            )));
         }
         let abstracted =
             choice.make_abstract || (interface && member.kind == HierarchyMemberKind::Method);
         if abstracted && !member.abstractable {
-            return Err(fail(format!(
+            return Err(fail(base_db::tr!(
+                "方法 `{}` 不能在目标类里声明为抽象",
                 "The method `{}` cannot be declared abstract in the destination",
                 member.name
             )));
         }
         if member.kind == HierarchyMemberKind::Method && target_has_method(db, target_class, member)
         {
-            return Err(fail(format!(
+            return Err(fail(base_db::tr!(
+                "目标类已经声明了 `{}`",
                 "The destination already declares `{}`",
                 member.label
             )));
         }
         if member.kind == HierarchyMemberKind::Field && target_has_field(db, target_class, member) {
-            return Err(fail(format!(
+            return Err(fail(base_db::tr!(
+                "目标类已经声明了字段 `{}`",
                 "The destination already declares the field `{}`",
                 member.name
             )));
         }
         if intermediate_has_member(db, source.class, target_class, member) {
-            return Err(fail(format!(
+            return Err(fail(base_db::tr!(
+                "这个类和目标类之间的类已经声明了 `{}`",
                 "A class between this class and the destination already declares `{}`",
                 member.label
             )));
@@ -961,7 +999,10 @@ pub(crate) fn pull_up_edit(
         requested.push(((*member).clone(), abstracted));
     }
     if requested.is_empty() {
-        return Err(fail("Select at least one member"));
+        return Err(fail(base_db::trs!(
+            "至少选择一个成员",
+            "Select at least one member"
+        )));
     }
 
     // A method that moves its body pulls the members it uses up with it.
@@ -1042,9 +1083,14 @@ pub(crate) fn pull_up_edit(
 // ---------------------------------------------------------------------------
 
 fn abstract_class_edit(db: &dyn Db, source: &ClassAt) -> Result<Option<TextEdit>, String> {
-    let data = class_data(db, source.class).ok_or_else(|| "The class is missing".to_owned())?;
+    let data = class_data(db, source.class)
+        .ok_or_else(|| base_db::trs!("找不到这个类", "The class is missing").to_owned())?;
     if data.is_interface() || matches!(data.kind, ClassKind::Record | ClassKind::Enum) {
-        return Err("An interface or record cannot be made abstract".to_owned());
+        return Err(base_db::trs!(
+            "接口或 record 不能改成 abstract",
+            "An interface or record cannot be made abstract"
+        )
+        .to_owned());
     }
     if source
         .decl
@@ -1058,7 +1104,11 @@ fn abstract_class_edit(db: &dyn Db, source: &ClassAt) -> Result<Option<TextEdit>
         .modifier_list()
         .is_some_and(|mods| mods.has(SyntaxKind::FINAL_KW))
     {
-        return Err("A final class cannot be made abstract".to_owned());
+        return Err(base_db::trs!(
+            "final 类不能改成 abstract",
+            "A final class cannot be made abstract"
+        )
+        .to_owned());
     }
     let keyword = source
         .decl
@@ -1071,7 +1121,9 @@ fn abstract_class_edit(db: &dyn Db, source: &ClassAt) -> Result<Option<TextEdit>
                 SyntaxKind::CLASS_KW | SyntaxKind::INTERFACE_KW | SyntaxKind::ENUM_KW
             )
         })
-        .ok_or_else(|| "The class declaration is incomplete".to_owned())?;
+        .ok_or_else(|| {
+            base_db::trs!("类声明不完整", "The class declaration is incomplete").to_owned()
+        })?;
     Ok(Some(TextEdit::insert(
         keyword.text_range().start(),
         "abstract ",
@@ -1082,22 +1134,27 @@ pub(crate) fn push_down_edit(
     db: &dyn Db,
     position: FilePosition,
     choices: &[HierarchyChoice],
-) -> Result<SourceChange, Vec<String>> {
-    let source = class_at(db, position).ok_or_else(|| fail("No class at the caret"))?;
+) -> Result<HierarchyEdit, Vec<String>> {
+    let source = class_at(db, position)
+        .ok_or_else(|| fail(base_db::trs!("光标处没有类", "No class at the caret")))?;
     if class_data(db, source.class).is_some_and(|data| data.is_interface()) {
-        return Err(fail(
-            "Pushing members down from an interface is not supported",
-        ));
+        return Err(fail(base_db::trs!(
+            "不支持从接口下移成员",
+            "Pushing members down from an interface is not supported"
+        )));
     }
     let targets = subclass_targets(db, source.class);
     if targets.is_empty() {
-        return Err(fail("The class has no direct source subclasses"));
+        return Err(fail(base_db::trs!(
+            "这个类没有源码中的直接子类",
+            "The class has no direct source subclasses"
+        )));
     }
     let sema = Semantics::new(db);
     let body = source
         .decl
         .body()
-        .ok_or_else(|| fail("The class has no body"))?;
+        .ok_or_else(|| fail(base_db::trs!("类没有类体", "The class has no body")))?;
     let members = direct_members(&sema, source.file, &body);
     let by_id: rustc_hash::FxHashMap<&str, &Member> = members
         .iter()
@@ -1108,12 +1165,17 @@ pub(crate) fn push_down_edit(
     let mut keep_abstract = false;
     let mut abstracted_bodies = Vec::new();
     for choice in choices {
-        let member = by_id
-            .get(choice.id.as_str())
-            .ok_or_else(|| fail(format!("Unknown member `{}`", choice.id)))?;
+        let member = by_id.get(choice.id.as_str()).ok_or_else(|| {
+            fail(base_db::tr!(
+                "未知的成员 `{}`",
+                "Unknown member `{}`",
+                choice.id
+            ))
+        })?;
         let abstracted = choice.make_abstract && member.kind == HierarchyMemberKind::Method;
         if abstracted && !member.abstractable {
-            return Err(fail(format!(
+            return Err(fail(base_db::tr!(
+                "方法 `{}` 不能保留为抽象",
                 "The method `{}` cannot be kept abstract",
                 member.name
             )));
@@ -1124,7 +1186,10 @@ pub(crate) fn push_down_edit(
                 continue;
             };
             if method.body().is_none() {
-                return Err(fail("An abstract method cannot be pushed down"));
+                return Err(fail(base_db::trs!(
+                    "抽象方法不能下移",
+                    "An abstract method cannot be pushed down"
+                )));
             }
             let Some(decl) = abstract_decl(method, false) else {
                 continue;
@@ -1141,7 +1206,10 @@ pub(crate) fn push_down_edit(
             if member.kind == HierarchyMemberKind::Method {
                 if let ast::Member::MethodDecl(method) = &member.decl {
                     if method.body().is_none() {
-                        return Err(fail("An abstract method cannot be pushed down"));
+                        return Err(fail(base_db::trs!(
+                            "抽象方法不能下移",
+                            "An abstract method cannot be pushed down"
+                        )));
                     }
                 }
             }
@@ -1154,7 +1222,10 @@ pub(crate) fn push_down_edit(
         }
     }
     if prepared.is_empty() {
-        return Err(fail("Select at least one member"));
+        return Err(fail(base_db::trs!(
+            "至少选择一个成员",
+            "Select at least one member"
+        )));
     }
 
     let target_classes: Vec<ClassId> = targets
@@ -1166,7 +1237,10 @@ pub(crate) fn push_down_edit(
         })
         .collect();
     if target_classes.is_empty() {
-        return Err(fail("The subclasses have no source files"));
+        return Err(fail(base_db::trs!(
+            "子类没有源文件",
+            "The subclasses have no source files"
+        )));
     }
     let mut edits = Edits::default();
     for target_class in &target_classes {
@@ -1223,13 +1297,123 @@ pub(crate) fn push_down_edit(
         let removal = member_removal(&source.text, member.decl.syntax().text_range());
         edits.add(source.file, db, TextEdit::replace(removal, ""));
     }
-    if target_classes.is_empty() {
-        return Err(fail("The subclasses have no source files"));
-    }
     if keep_abstract {
         if let Some(edit) = abstract_class_edit(db, &source).map_err(fail)? {
             edits.add(source.file, db, edit);
         }
     }
-    Ok(edits.finish())
+    let warnings = uses_left_behind(db, &source, &target_classes, &prepared);
+    Ok((edits.finish(), warnings))
+}
+
+/// Uses of the members pushed down (without an abstract declaration left in the base) that will
+/// no longer compile, such as calls through a variable typed as the base or uses left in the base.
+fn uses_left_behind(
+    db: &dyn Db,
+    source: &ClassAt,
+    targets: &[ClassId],
+    prepared: &[Prepared],
+) -> Vec<HierarchyWarning> {
+    let sema = Semantics::new(db);
+    let source_file = source.file.file_id(db);
+    let moved: Vec<TextRange> = prepared
+        .iter()
+        .map(|p| p.member.decl.syntax().text_range())
+        .collect();
+    let mut warnings = Vec::new();
+    for prepared_member in prepared.iter().filter(|p| !p.make_abstract) {
+        let member = &prepared_member.member;
+        let name = match &member.decl {
+            ast::Member::MethodDecl(method) => method.name().map(|n| n.syntax().text_range()),
+            ast::Member::FieldDecl(field) => field
+                .declarators()
+                .next()
+                .and_then(|d| d.name())
+                .map(|n| n.syntax().text_range()),
+            _ => None,
+        };
+        let Some(name) = name else {
+            continue;
+        };
+        let position = FilePosition {
+            file_id: source_file,
+            offset: name.start(),
+        };
+        let refs = crate::references::find_all_refs(db, position, false).unwrap_or_default();
+        for item in refs {
+            if item.file_id == source_file && moved.iter().any(|r| r.contains_range(item.range)) {
+                continue;
+            }
+            if receives_member(db, &sema, &item, targets) {
+                continue;
+            }
+            warnings.push(HierarchyWarning {
+                message: base_db::tr!(
+                    "`{}` 下移后这里无法再访问它",
+                    "`{}` is no longer accessible here after it is pushed down",
+                    member.name
+                ),
+                location: FileRange {
+                    file_id: item.file_id,
+                    range: item.range,
+                },
+            });
+        }
+    }
+    warnings
+}
+
+/// The reference still reaches the pushed member: through an expression whose static type is a
+/// class that receives it (or inherits it from one), or unqualified / through `this` / `super`
+/// inside such a class.
+fn receives_member(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    item: &crate::references::ReferenceItem,
+    targets: &[ClassId],
+) -> bool {
+    let receives = |class: ClassId| {
+        targets
+            .iter()
+            .any(|target| hir::is_subclass_of(db, class, *target))
+    };
+    let Some(file) = base_db::source_file(db, item.file_id) else {
+        return false;
+    };
+    let root = base_db::parse(db, file).syntax_node();
+    let node = match root.covering_element(item.range) {
+        syntax::NodeOrToken::Node(node) => node,
+        syntax::NodeOrToken::Token(token) => match token.parent() {
+            Some(parent) => parent,
+            None => return false,
+        },
+    };
+    // Only the call or field access whose name is this reference (not an enclosing call that
+    // takes it as an argument).
+    let names_it = |name: Option<ast::NameRef>| {
+        name.is_some_and(|name| name.syntax().text_range() == item.range)
+    };
+    let receiver = node.ancestors().take(3).find_map(|n| {
+        if let Some(call) = ast::MethodCall::cast(n.clone()) {
+            names_it(call.name_ref()).then(|| call.receiver())
+        } else {
+            let access = ast::FieldAccess::cast(n)?;
+            names_it(access.name_ref()).then(|| access.receiver())
+        }
+    });
+    match receiver.flatten() {
+        Some(ast::Expr::ThisExpr(_) | ast::Expr::SuperExpr(_)) | None => {}
+        Some(expr) => {
+            return sema
+                .type_of_expr(file, &expr)
+                .and_then(|ty| ty.as_class())
+                .is_some_and(receives);
+        }
+    }
+    let Some(decl) = node.ancestors().find_map(ast::TypeDecl::cast) else {
+        return false;
+    };
+    sema.class_of_decl(file, &decl)
+        .or_else(|| sema.local_class_of_decl(file, &decl))
+        .is_some_and(receives)
 }
