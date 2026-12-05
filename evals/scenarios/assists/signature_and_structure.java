@@ -70,7 +70,7 @@ public class Child extends Base {
     }
 }
 //? assist pull_up_method pull ; has "    void existing() {}\n\n    protected List<String> collect(int limit) {\n        List<String> out = new ArrayList<>();" ; has "import java.util.ArrayList;\nimport java.util.List;\n\npublic class Base" ; has "private int own;\n\n    int usesOwn()"
-//? noassist pull_up_method uses_own
+//? assist pull_up_method uses_own ; has "protected int own;\n\n    int usesOwn() { return own; }" ; lacks "class Child extends Base {\n    private int own;"
 //? noassist pull_up_method clash
 //? assist move_parameter_right w ; has "area(int height, int width, String label)" ; has "area(2, a, \"x\") + area(a + 1, 1, \"y\")"
 //? assist move_parameter_left l ; has "area(int width, String label, int height)" ; has "area(a, \"x\", 2)"

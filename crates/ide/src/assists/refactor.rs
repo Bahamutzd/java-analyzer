@@ -1600,9 +1600,9 @@ pub(super) fn pull_up_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(method_decl) = name.syntax().parent().and_then(ast::MethodDecl::cast) else {
         return;
     };
-    let Some(body) = method_decl.body() else {
+    if method_decl.body().is_none() {
         return;
-    };
+    }
     let Some(method) = ctx.sema.method_of_decl(ctx.file, method_decl.syntax()) else {
         return;
     };
@@ -1629,213 +1629,40 @@ pub(super) fn pull_up_method(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         chain.push(parent);
         current = parent;
     }
-    for (i, &parent) in chain.iter().enumerate() {
-        // 方法不能用到被跳过的中间类的成员；中间类里也不能有同名方法（否则会继承到它的版本）
-        let mut own = vec![class];
-        own.extend_from_slice(&chain[..i]);
-        if let Some(assist) = pull_up_to(ctx, &method_decl, &body, method, &own, parent) {
-            out.push(assist);
-        }
-    }
-}
-
-/// 把方法上移到 `parent`。`own` 是方法体不能依赖的类：方法所在的类，以及它和 `parent` 之间的类。
-fn pull_up_to(
-    ctx: &AssistCtx<'_>,
-    method_decl: &ast::MethodDecl,
-    body: &ast::Block,
-    method: hir::MethodId,
-    own: &[ClassId],
-    parent: ClassId,
-) -> Option<Assist> {
-    let db = ctx.db;
-    let class = method.class;
-    let data = class_data(db, class)?;
-    let method_data = &data.methods[method.idx as usize];
-    let parent_data = class_data(db, parent)?;
-    let same_method = |m: &hir::MethodData| {
-        m.name == method_data.name && m.params.len() == method_data.params.len()
+    let position = crate::FilePosition {
+        file_id: ctx.file_id,
+        offset: ctx.range.start(),
     };
-    if parent_data.methods.iter().any(same_method)
-        || own[1..]
-            .iter()
-            .any(|c| class_data(db, *c).is_some_and(|d| d.methods.iter().any(same_method)))
-    {
-        return None;
-    }
-    let parent_source = Definition::Class(parent).source(db)?;
-    let parent_file = parent_source.file;
-    let parent_file_id = parent_file.file_id(db);
-    let parent_root = base_db::parse(db, parent_file).syntax_node();
-    let parent_decl = parent_root
-        .covering_element(parent_source.focus_range)
-        .ancestors()
-        .find_map(ast::TypeDecl::cast)?;
-
-    // 方法体不能依赖子类自己的成员
-    let body_id = ctx.sema.body_of(ctx.file, body.syntax())?;
-    let result = hir::infer(db, body_id);
-    let uses_own_members = result.resolutions().any(|(range, resolution)| {
-        method_decl.syntax().text_range().contains_range(range)
-            && match resolution {
-                hir::Resolution::Field(field) => own.contains(&field.class),
-                hir::Resolution::Method(m) => own.contains(&m.class) && *m != method,
-                hir::Resolution::Class(c) => {
-                    own.contains(c)
-                        || class_data(db, *c).is_some_and(|d| {
-                            own.iter().any(|o| {
-                                class_data(db, *o).is_some_and(|od| {
-                                    d.outer.as_deref() == Some(od.binary_name.as_str())
-                                })
-                            })
-                        })
-                }
-                _ => false,
-            }
-    });
-    // `this` 只允许作为接收者出现（它的类型会从子类变成父类）
-    let bare_this = method_decl.syntax().descendants().any(|n| {
-        n.kind() == SyntaxKind::THIS_EXPR
-            && n.parent().is_none_or(|p| {
-                !matches!(p.kind(), SyntaxKind::FIELD_ACCESS | SyntaxKind::METHOD_CALL)
-            })
-    });
-    let uses_super = method_decl
-        .syntax()
-        .descendants()
-        .any(|n| n.kind() == SyntaxKind::SUPER_EXPR);
-    if uses_own_members || bare_this || uses_super {
-        return None;
-    }
-
-    // 方法里用到的类型在父类的文件里也要能用简单名写出来，否则补 import
-    let mut edits: Vec<(FileId, TextEdit)> = Vec::new();
-    if parent_file != ctx.file {
-        let parent_scope = hir::TypeScope::class(db, parent);
-        let mut imported: Vec<String> = Vec::new();
-        for name_ref in method_decl
-            .syntax()
-            .descendants()
-            .filter_map(ast::NameRef::cast)
-        {
-            // `new Foo()` 里的类名解析到的是构造器
-            let used = match ctx.sema.classify_name_ref(ctx.file, &name_ref) {
-                Some(Definition::Class(used)) => used,
-                Some(Definition::Method(ctor))
-                    if class_data(db, ctor.class).is_some_and(|d| {
-                        d.methods
-                            .get(ctor.idx as usize)
-                            .is_some_and(|m| m.is_constructor)
-                    }) =>
-                {
-                    ctor.class
-                }
-                _ => continue,
-            };
-            // 只看简单名（限定名的第一段）
-            let simple = name_ref.syntax().parent().is_some_and(|p| match p.kind() {
-                SyntaxKind::CLASS_TYPE => {
-                    ast::ClassType::cast(p).is_some_and(|t| t.qualifier().is_none())
-                }
-                SyntaxKind::NAME_EXPR => true,
-                _ => false,
-            });
-            if !simple {
-                continue;
-            }
-            let visible = matches!(
-                hir::resolve_simple_type(db, &parent_scope, &name_ref.text()),
-                Some(hir::TypeNs::Class(found)) if found == used
-            );
-            if visible {
-                continue;
-            }
-            let qualified = ide_db::imports::importable_name(db, used)?;
-            if !imported.contains(&qualified) {
-                imported.push(qualified);
-            }
-        }
-        // 多条 import 插在同一个位置，合并成一处修改
-        imported.sort();
-        if let Some(first) = imported.first() {
-            let mut edit = ide_db::imports::insert_import(db, parent_file, first);
-            let all: Vec<String> = imported.iter().map(|q| format!("import {q};")).collect();
-            edit.new_text = edit
-                .new_text
-                .replace(&format!("import {first};"), &all.join("\n"));
-            edits.push((parent_file_id, edit));
-        }
-    }
-
-    // 文本：去掉原来的缩进，按父类的缩进重排；private 改成 protected，子类才能继续调用
-    let own_indent = ctx.indent_at(method_decl.syntax().text_range().start());
-    let mut text = method_decl.syntax().text().to_string();
-    if let Some(private) = method_decl
-        .modifier_list()
-        .and_then(|m| m.keywords().find(|k| k.kind() == SyntaxKind::PRIVATE_KW))
-    {
-        let start =
-            usize::from(private.text_range().start() - method_decl.syntax().text_range().start());
-        text.replace_range(start..start + "private".len(), "protected");
-    }
-    let parent_text: &str = parent_file.text(db);
-    let parent_name = parent_decl.name()?;
-    let name_start = usize::from(parent_name.syntax().text_range().start());
-    let line_start = parent_text[..name_start].rfind('\n').map_or(0, |i| i + 1);
-    let parent_indent: String = parent_text[line_start..]
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect();
-    let inner = format!("{parent_indent}    ");
-    let mut rendered = String::from("\n");
-    for (i, line) in text.lines().enumerate() {
-        let line = if i == 0 {
-            line
-        } else {
-            line.strip_prefix(own_indent.as_str())
-                .unwrap_or(line.trim_start())
+    let handle = crate::hierarchy_refactor::method_handle(&method_decl);
+    for &parent in &chain {
+        let Some(parent_data) = class_data(db, parent) else {
+            continue;
         };
-        if !line.trim().is_empty() {
-            rendered.push_str(&inner);
-            rendered.push_str(line);
+        let destination = parent_data.binary_name.replace(['/', '$'], ".");
+        let choice = crate::HierarchyChoice {
+            id: handle.clone(),
+            make_abstract: false,
+        };
+        let Ok(change) =
+            crate::hierarchy_refactor::pull_up_edit(db, position, &destination, &[choice])
+        else {
+            continue;
+        };
+        if change.is_empty() {
+            continue;
         }
-        rendered.push('\n');
+        out.push(Assist {
+            id: "pull_up_method",
+            label: base_db::tr!(
+                "把 {} 上移到 {}",
+                "Pull {} up to {}",
+                method_data.name,
+                parent_data.name
+            ),
+            kind: AssistKind::Refactor,
+            change,
+        });
     }
-    let close = parent_decl
-        .body()
-        .and_then(|b| b.syntax().last_token())
-        .filter(|t| t.kind() == SyntaxKind::R_CURLY)?;
-    let close_start = usize::from(close.text_range().start());
-    let close_line = parent_text[..close_start].rfind('\n').map_or(0, |i| i + 1);
-    let insert = if parent_text[close_line..close_start].trim().is_empty() && close_line > 0 {
-        TextEdit::insert(TextSize::from(close_line as u32), rendered)
-    } else {
-        TextEdit::insert(
-            close.text_range().start(),
-            format!("{rendered}{parent_indent}"),
-        )
-    };
-    edits.push((parent_file_id, insert));
-    // 删掉方法，连同它前面的一个空行（否则会留下两个连着的空行）
-    let mut removal = statement_removal_range(ctx.text, method_decl.syntax().text_range());
-    let before = &ctx.text[..usize::from(removal.start())];
-    let after = &ctx.text[usize::from(removal.end())..];
-    let blank_after = after.lines().next().is_some_and(|l| l.trim().is_empty());
-    if blank_after && before.ends_with("\n\n") {
-        removal = TextRange::new(removal.start() - TextSize::from(1), removal.end());
-    }
-    edits.push((ctx.file_id, TextEdit::replace(removal, "")));
-    Some(Assist {
-        id: "pull_up_method",
-        label: base_db::tr!(
-            "把 {} 上移到 {}",
-            "Pull {} up to {}",
-            method_data.name,
-            parent_data.name
-        ),
-        kind: AssistKind::Refactor,
-        change: group_edits(edits),
-    })
 }
 
 // ---------------------------------------------------------------------------

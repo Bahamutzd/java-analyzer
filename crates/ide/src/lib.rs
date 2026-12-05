@@ -17,6 +17,9 @@ mod doc_comment;
 mod endpoints;
 mod formatting;
 mod hierarchy;
+mod hierarchy_refactor;
+#[cfg(test)]
+mod hierarchy_refactor_tests;
 mod highlight;
 mod hover;
 #[cfg(test)]
@@ -73,6 +76,9 @@ pub use crate::{
     code_lens::{CodeLens, CodeLensKind},
     formatting::{BlankLineOptions, BraceStyle, FormatOptions, SpacingOptions},
     hierarchy::CallItem,
+    hierarchy_refactor::{
+        HierarchyChoice, HierarchyInfo, HierarchyMember, HierarchyMemberKind, HierarchyTarget,
+    },
     highlight::{HlMods, HlRange, HlTag},
     hover::HoverResult,
     inlay_hints::{InlayHint, InlayKind},
@@ -708,6 +714,35 @@ impl Analysis {
 
     pub fn subtypes(&self, key: &DefKey) -> Cancellable<Vec<NavigationTarget>> {
         self.with_db(|db| hierarchy::subtypes(db, key))
+    }
+
+    /// Pull Members Up 对话框：类、可以上移的成员和父类型。
+    pub fn pull_up_info(&self, position: FilePosition) -> Cancellable<Option<HierarchyInfo>> {
+        self.with_db(|db| hierarchy_refactor::pull_up_info(db, position))
+    }
+
+    /// Push Members Down 对话框：类、可以下移的成员和直接子类。
+    pub fn push_down_info(&self, position: FilePosition) -> Cancellable<Option<HierarchyInfo>> {
+        self.with_db(|db| hierarchy_refactor::push_down_info(db, position))
+    }
+
+    /// 把选中的成员上移到 `target`；服务器按当前文本重新计算。
+    pub fn pull_up(
+        &self,
+        position: FilePosition,
+        target: &str,
+        members: &[HierarchyChoice],
+    ) -> Cancellable<Result<SourceChange, Vec<String>>> {
+        self.with_db(|db| hierarchy_refactor::pull_up_edit(db, position, target, members))
+    }
+
+    /// 把选中的成员下移到直接子类。
+    pub fn push_down(
+        &self,
+        position: FilePosition,
+        members: &[HierarchyChoice],
+    ) -> Cancellable<Result<SourceChange, Vec<String>>> {
+        self.with_db(|db| hierarchy_refactor::push_down_edit(db, position, members))
     }
 
     /// 重命名前的检查：返回可以重命名的范围和当前名字，或者不能重命名的原因。

@@ -484,6 +484,47 @@ lambda、文档注释里的 `@param` 和 `{@link}` / `{@linkplain}` 引用。方
 和新的形参列表对不上、方法仍是泛型但类型形参个数变了、子类没有声明构造器因而无法给隐式的
 `super()` 补实参。增加受检异常时声明会更新，但调用处需要手动加 `throws` 或 `try`。
 
+### `java-analyzer/pullUpInfo` / `pullUp` 和 `pushDownInfo` / `pushDown`
+
+给有对话框的客户端做 Pull Members Up / Push Members Down。两个方向的 Info/Edit 形状相同，
+都在 `capabilities.experimental` 里声明；服务器不保存状态。
+
+`Info` 的参数是类和成员所在的光标，结果：
+
+```jsonc
+{
+  "className": "Dog",
+  "targets": [
+    { "id": "app.Animal", "name": "Animal", "qualifiedName": "app.Animal", "interface": false },
+    { "id": "app.Speaker", "name": "Speaker", "qualifiedName": "app.Speaker", "interface": true }
+  ],
+  "members": [
+    { "id": "field:tail", "label": "tail : int", "kind": "field", "selected": false, "abstractable": false },
+    { "id": "method:bark()", "label": "bark() : String", "kind": "method", "selected": true, "abstractable": true }
+  ]
+}
+```
+
+`selected` 是光标所在的成员；`abstractable` 表示上移时能否在目标里声明为抽象，或下移时能否
+在基类里保留抽象声明。目标只列工作区源码里的类/接口；push down 列直接子类。
+
+`Edit` 的参数：
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/Dog.java" },
+  "position": { "line": 1, "character": 13 },
+  "target": "app.Animal",                 // pullUp；pushDown 省略
+  "members": [{ "id": "method:bark()", "makeAbstract": false }]
+}
+```
+
+结果里的 `edit` 是普通的 LSP `WorkspaceEdit`，`problems` 的格式和 Extract Interface 相同。
+上移一个会移动方法体的方法时，它用到的本类字段/方法会递归地一起上移；用到中间类的成员时
+返回 error。上移到接口、或者 `makeAbstract` 为 true 时，目标里生成抽象声明，原方法的实现留在
+子类。下移把成员复制到每个直接子类并从基类删除；`makeAbstract` 为 true 时基类保留抽象声明
+并把类改成 abstract。
+
 ## 调试（Debug Adapter Protocol）
 
 `java-analyzer dap` 在标准输入输出上运行一个调试适配器（DAP，分帧方式和 LSP 一样）。

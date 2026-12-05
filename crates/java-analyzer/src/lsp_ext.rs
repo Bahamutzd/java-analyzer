@@ -313,3 +313,103 @@ pub struct ChangeSignatureResult {
     pub edit: Option<WorkspaceEdit>,
     pub problems: Vec<RefactorProblem>,
 }
+
+/// 对话框驱动的 Pull Members Up / Push Members Down。`Info` 返回类、目标成员和可去的位置；
+/// `pullUp` / `pushDown` 按当前文本重新计算，服务器不保存状态。
+pub enum PullUpInfo {}
+pub enum PullUp {}
+pub enum PushDownInfo {}
+pub enum PushDown {}
+
+impl lsp_types::request::Request for PullUpInfo {
+    type Params = HierarchyInfoParams;
+    type Result = Option<HierarchyInfoResult>;
+    const METHOD: &'static str = "java-analyzer/pullUpInfo";
+}
+
+impl lsp_types::request::Request for PullUp {
+    type Params = HierarchyEditParams;
+    type Result = HierarchyResult;
+    const METHOD: &'static str = "java-analyzer/pullUp";
+}
+
+impl lsp_types::request::Request for PushDownInfo {
+    type Params = HierarchyInfoParams;
+    type Result = Option<HierarchyInfoResult>;
+    const METHOD: &'static str = "java-analyzer/pushDownInfo";
+}
+
+impl lsp_types::request::Request for PushDown {
+    type Params = HierarchyEditParams;
+    type Result = HierarchyResult;
+    const METHOD: &'static str = "java-analyzer/pushDown";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HierarchyInfoParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HierarchyInfoResult {
+    pub class_name: String,
+    pub targets: Vec<HierarchyTargetResult>,
+    pub members: Vec<HierarchyMemberResult>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HierarchyTargetResult {
+    pub id: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub interface: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HierarchyMemberKind {
+    Field,
+    Method,
+    Type,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HierarchyMemberResult {
+    pub id: String,
+    pub label: String,
+    pub kind: HierarchyMemberKind,
+    pub selected: bool,
+    pub abstractable: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HierarchyEditParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    /// pullUp 的目标；pushDown 忽略。
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub members: Vec<HierarchyChoice>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HierarchyChoice {
+    pub id: String,
+    #[serde(default)]
+    pub make_abstract: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HierarchyResult {
+    pub edit: Option<WorkspaceEdit>,
+    pub problems: Vec<RefactorProblem>,
+}

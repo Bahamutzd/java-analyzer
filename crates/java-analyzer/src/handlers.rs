@@ -1739,6 +1739,157 @@ fn change_signature_error(message: &str) -> lsp_ext::ChangeSignatureResult {
     }
 }
 
+/// `java-analyzer/pullUpInfo` / `pushDownInfo`：对话框需要的类、成员和目标。
+fn hierarchy_info(
+    snap: Snapshot,
+    params: lsp_ext::HierarchyInfoParams,
+    pull_up: bool,
+) -> anyhow::Result<Option<lsp_ext::HierarchyInfoResult>> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let info = if pull_up {
+        snap.analysis.pull_up_info(position)?
+    } else {
+        snap.analysis.push_down_info(position)?
+    };
+    Ok(info.map(|info| lsp_ext::HierarchyInfoResult {
+        class_name: info.class_name,
+        targets: info
+            .targets
+            .into_iter()
+            .map(|target| lsp_ext::HierarchyTargetResult {
+                id: target.id,
+                name: target.name,
+                qualified_name: target.qualified_name,
+                interface: target.interface,
+            })
+            .collect(),
+        members: info
+            .members
+            .into_iter()
+            .map(|member| lsp_ext::HierarchyMemberResult {
+                id: member.id,
+                label: member.label,
+                kind: match member.kind {
+                    ide::HierarchyMemberKind::Field => lsp_ext::HierarchyMemberKind::Field,
+                    ide::HierarchyMemberKind::Method => lsp_ext::HierarchyMemberKind::Method,
+                    ide::HierarchyMemberKind::Type => lsp_ext::HierarchyMemberKind::Type,
+                },
+                selected: member.selected,
+                abstractable: member.abstractable,
+            })
+            .collect(),
+    }))
+}
+
+fn hierarchy_choices(params: &lsp_ext::HierarchyEditParams) -> Vec<ide::HierarchyChoice> {
+    params
+        .members
+        .iter()
+        .map(|member| ide::HierarchyChoice {
+            id: member.id.clone(),
+            make_abstract: member.make_abstract,
+        })
+        .collect()
+}
+
+fn hierarchy_result(
+    snap: &Snapshot,
+    result: Result<ide::SourceChange, Vec<String>>,
+) -> anyhow::Result<lsp_ext::HierarchyResult> {
+    match result {
+        Ok(change) if !change.is_empty() => Ok(lsp_ext::HierarchyResult {
+            edit: Some(proto::workspace_edit(snap, &change)?),
+            problems: Vec::new(),
+        }),
+        Ok(_) => Ok(hierarchy_error(base_db::trs!(
+            "没有可以移动的成员",
+            "No members can be moved"
+        ))),
+        Err(messages) => Ok(lsp_ext::HierarchyResult {
+            edit: None,
+            problems: messages
+                .into_iter()
+                .map(|message| lsp_ext::RefactorProblem {
+                    severity: lsp_ext::RefactorSeverity::Error,
+                    message,
+                    location: None,
+                })
+                .collect(),
+        }),
+    }
+}
+
+fn hierarchy_error(message: &str) -> lsp_ext::HierarchyResult {
+    lsp_ext::HierarchyResult {
+        edit: None,
+        problems: vec![lsp_ext::RefactorProblem {
+            severity: lsp_ext::RefactorSeverity::Error,
+            message: message.to_owned(),
+            location: None,
+        }],
+    }
+}
+
+pub fn pull_up_info(
+    snap: Snapshot,
+    params: lsp_ext::HierarchyInfoParams,
+) -> anyhow::Result<Option<lsp_ext::HierarchyInfoResult>> {
+    hierarchy_info(snap, params, true)
+}
+
+pub fn push_down_info(
+    snap: Snapshot,
+    params: lsp_ext::HierarchyInfoParams,
+) -> anyhow::Result<Option<lsp_ext::HierarchyInfoResult>> {
+    hierarchy_info(snap, params, false)
+}
+
+pub fn pull_up(
+    snap: Snapshot,
+    params: lsp_ext::HierarchyEditParams,
+) -> anyhow::Result<lsp_ext::HierarchyResult> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document.clone(),
+            position: params.position,
+        },
+    )?;
+    let Some(target) = params.target.clone() else {
+        return Ok(hierarchy_error(base_db::trs!(
+            "没有选择目标类",
+            "No destination class was selected"
+        )));
+    };
+    let result = snap
+        .analysis
+        .pull_up(position, &target, &hierarchy_choices(&params))?;
+    hierarchy_result(&snap, result)
+}
+
+pub fn push_down(
+    snap: Snapshot,
+    params: lsp_ext::HierarchyEditParams,
+) -> anyhow::Result<lsp_ext::HierarchyResult> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document.clone(),
+            position: params.position,
+        },
+    )?;
+    let result = snap
+        .analysis
+        .push_down(position, &hierarchy_choices(&params))?;
+    hierarchy_result(&snap, result)
+}
+
 #[cfg(test)]
 mod path_tests {
     use std::path::Path;

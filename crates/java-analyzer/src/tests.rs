@@ -2697,3 +2697,104 @@ fn change_signature_info_and_edit() {
     assert_eq!(refused["problems"][0]["severity"], "error");
     client.shutdown();
 }
+
+#[test]
+fn pull_up_info_and_edit_move_dependencies() {
+    let project = TempProject::new(&[
+        (
+            "src/app/Animal.java",
+            "package app;\npublic class Animal {\n}\n",
+        ),
+        (
+            "src/app/Dog.java",
+            "package app;\npublic class Dog extends Animal {\n    int tail;\n    int wag() { return tail; }\n}\n",
+        ),
+        (
+            "src/app/Main.java",
+            "package app;\nclass Main {\n    int run(Dog dog) { return dog.wag(); }\n}\n",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let dog_url = project.url("src/app/Dog.java");
+    let dog_text = std::fs::read_to_string(project.path("src/app/Dog.java")).unwrap();
+    client.open(&dog_url, &dog_text);
+
+    let info = client.request_raw(
+        "java-analyzer/pullUpInfo",
+        json!({ "textDocument": { "uri": dog_url }, "position": { "line": 1, "character": 13 } }),
+    );
+    assert_eq!(info["className"], "Dog");
+    assert_eq!(info["targets"][0]["id"], "app.Animal");
+    assert!(info["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|member| member["id"] == "method:wag()"));
+    assert!(info["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|member| member["id"] == "field:tail"));
+
+    let result = client.request_raw(
+        "java-analyzer/pullUp",
+        json!({
+            "textDocument": { "uri": dog_url },
+            "position": { "line": 1, "character": 13 },
+            "target": "app.Animal",
+            "members": [{ "id": "method:wag()", "makeAbstract": false }],
+        }),
+    );
+    assert_eq!(result["problems"], json!([]));
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(json.contains("int tail;"), "{json}");
+    assert!(json.contains("int wag()"), "{json}");
+    assert!(json.contains("return tail;"), "{json}");
+    client.shutdown();
+}
+
+#[test]
+fn push_down_info_and_edit_reach_direct_subclasses() {
+    let project = TempProject::new(&[
+        (
+            "src/app/Animal.java",
+            "package app;\npublic class Animal {\n    String name;\n    String describe() { return name; }\n}\n",
+        ),
+        ("src/app/Dog.java", "package app;\npublic class Dog extends Animal {\n}\n"),
+        ("src/app/Cat.java", "package app;\npublic class Cat extends Animal {\n}\n"),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Animal.java");
+    let text = std::fs::read_to_string(project.path("src/app/Animal.java")).unwrap();
+    client.open(&url, &text);
+
+    let info = client.request_raw(
+        "java-analyzer/pushDownInfo",
+        json!({ "textDocument": { "uri": url }, "position": { "line": 1, "character": 13 } }),
+    );
+    assert_eq!(info["className"], "Animal");
+    let mut targets: Vec<String> = info["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|target| target["id"].as_str().unwrap().to_owned())
+        .collect();
+    targets.sort();
+    assert_eq!(targets, ["app.Cat", "app.Dog"]);
+
+    let result = client.request_raw(
+        "java-analyzer/pushDown",
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": 1, "character": 13 },
+            "members": [{ "id": "method:describe()", "makeAbstract": true }],
+        }),
+    );
+    assert_eq!(result["problems"], json!([]));
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(json.contains("abstract String describe();"), "{json}");
+    assert!(json.contains("\"abstract \""), "{json}");
+    assert!(json.contains("abstract String describe();"), "{json}");
+    assert_eq!(json.matches("@Override").count(), 2, "{json}");
+    client.shutdown();
+}
