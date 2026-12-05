@@ -275,6 +275,114 @@ class Circle implements Shape {
     assert_eq!(result.info.docs.as_deref(), Some("The area."));
 }
 
+fn hover_info(text: &str) -> hover::HoverResult {
+    let fx = fixture(text);
+    hover::hover(&fx.db, position(&fx)).unwrap().info
+}
+
+#[test]
+fn hover_shows_enum_constant_arguments_and_ordinal() {
+    let text = r#"
+enum Op {
+    CREATE("1", "提交"),
+    UPDATE("2",
+           "修改") { },
+    DELETE;
+    Op(String code, String desc) {}
+    Op() {}
+}
+class Main { Object o = Op.NAME; }
+"#;
+    let cases = [
+        ("CR$0EATE", "Op CREATE(\"1\", \"提交\")", 0),
+        ("UP$0DATE", "Op UPDATE(\"2\", \"修改\") {...}", 1),
+        ("DE$0LETE", "Op DELETE", 2),
+    ];
+    for (name, signature, ordinal) in cases {
+        let info = hover_info(&text.replace("NAME", name));
+        assert_eq!(info.signature, signature);
+        assert_eq!(
+            info.notes,
+            [base_db::tr!(
+                "// 枚举常量序数：{ordinal}",
+                "// Enum constant ordinal: {ordinal}"
+            )]
+        );
+    }
+}
+
+#[test]
+fn hover_shows_declaration_annotations() {
+    let info = hover_info(
+        r#"
+@interface Route {
+    String value() default "/";
+    int order() default 0;
+}
+class Main {
+    @Deprecated
+    @Route(value = "/main" /* 入口 */,
+           order = 1)
+    void run() {}
+    void f() { ru$0n(); }
+}
+"#,
+    );
+    assert_eq!(
+        info.annotations,
+        ["@Deprecated", "@Route(value = \"/main\", order = 1)"]
+    );
+    let markdown = info.to_markdown();
+    assert!(
+        markdown.contains(
+            "```java\n@Deprecated\n@Route(value = \"/main\", order = 1)\nvoid run()\n```"
+        ),
+        "{markdown}"
+    );
+
+    let info = hover_info("class Main {\n    @Deprecated int cou$0nt, other;\n}\n");
+    assert_eq!(info.annotations, ["@Deprecated"]);
+}
+
+#[test]
+fn hover_shows_annotation_element_default() {
+    let info = hover_info("@interface Route {\n    String val$0ue() default \"/\";\n}\n");
+    assert_eq!(info.signature, "String value() default \"/\"");
+}
+
+#[test]
+fn hover_lists_overridden_and_implemented_methods() {
+    let text = r#"
+interface Shape { double area(); }
+abstract class Base implements Shape {
+    public String toString() { return ""; }
+}
+class Circle extends Base {
+    public double ar$0ea() { return 1; }
+    public String toString() { return "c"; }
+}
+"#;
+    let info = hover_info(text);
+    assert_eq!(
+        info.supers,
+        [base_db::tr!(
+            "指定者：`Shape` 中的 `area`",
+            "Specified by: `area` in `Shape`"
+        )]
+    );
+    let text = text
+        .replace("ar$0ea", "area")
+        .replace("toString() { return \"c\"", "toStr$0ing() { return \"c\"");
+    let info = hover_info(&text);
+    assert_eq!(
+        info.supers,
+        [base_db::tr!(
+            "覆盖：`Base` 中的 `toString`",
+            "Overrides: `toString` in `Base`"
+        )]
+    );
+}
+
 /// 字段的文档注释挂在 FIELD_DECL 上：没有初始值、`final`、注解、数组、一行声明多个变量
 /// 和 Lombok 访问器都要找得到。
 #[test]
