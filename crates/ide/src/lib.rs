@@ -593,7 +593,10 @@ impl Analysis {
         position: FilePosition,
         include_declaration: bool,
     ) -> Cancellable<Option<Vec<ReferenceItem>>> {
-        self.with_db(|db| references::find_all_refs(db, position, include_declaration))
+        self.with_db(|db| match Self::config_file(db, position.file_id) {
+            Some(r) => config_file::find_all_refs(db, &r, position.offset, include_declaration),
+            None => references::find_all_refs(db, position, include_declaration),
+        })
     }
 
     pub fn highlight_related(

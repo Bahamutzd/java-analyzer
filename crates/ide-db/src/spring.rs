@@ -1,5 +1,5 @@
 //! Spring 配置：`application*.properties` / `.yml` 里的配置项，以及 Java 代码里引用它们的地方
-//! （`@Value("${key:default}")`、`environment.getProperty("key")`）。
+//! （`@Value("${key:default}")`、`environment.getProperty("key")`、`@ConditionalOnProperty`）。
 //!
 //! 配置项按 Spring 的宽松绑定比较：忽略大小写、`-` 和 `_`（`app.max-size` 等同于 `app.maxSize`）。
 
@@ -383,13 +383,21 @@ pub fn placeholders(literal: &SyntaxToken) -> Vec<Placeholder> {
 }
 
 /// 字符串字面量所在的配置引用：`@Value("...")` 的值（返回其中的占位符），
-/// 或者 `xxx.getProperty("key")` 的第一个实参（整个字面量就是键）。
+/// `xxx.getProperty("key")` 的第一个实参（整个字面量就是键），
+/// 或者 `@ConditionalOnProperty` 的 `name` / `value` 里的一个名字。
 pub enum PropertyUse {
     /// `@Value`：里面的 `${...}`
     Value(Vec<Placeholder>),
     /// `getProperty("key")`：键的范围（引号里面）
     Lookup(Placeholder),
+    /// `@ConditionalOnProperty`：键是拼上 `prefix` 之后的完整键，范围是这个名字（引号里面）。
+    /// 键不存在是这个条件的正常用法，不算未定义；注解是不是 Spring Boot 的那个由调用方解析
+    Condition(Placeholder, ast::Annotation),
 }
+
+/// Spring Boot 的 `@ConditionalOnProperty`（二进制名）。
+const CONDITIONAL_ON_PROPERTY: &str =
+    "org/springframework/boot/autoconfigure/condition/ConditionalOnProperty";
 
 pub fn property_use(
     literal: &SyntaxToken,
@@ -400,6 +408,9 @@ pub fn property_use(
     }
     let expr = literal.parent()?;
     let parent = expr.parent()?;
+    if let Some(condition) = condition_key(literal, &parent) {
+        return Some(condition);
+    }
     // `@Value("...")` 或 `@Value(value = "...")`
     let annotation = ast::AnnotationArg::cast(parent.clone())
         .filter(|arg| arg.name_ref().is_none_or(|n| n.text() == "value"))
@@ -438,6 +449,105 @@ pub fn property_use(
     None
 }
 
+/// `@ConditionalOnProperty(name = "a")`、`(value = {"a", "b"})`、`("a")` 里的一个名字，
+/// 按 Spring Boot 的 `OnPropertyCondition` 拼上 `prefix`（去掉首尾空白，非空且不以 `.` 结尾时补 `.`）。
+/// `prefix` 不是字面量、或者字面量里有转义时不认，免得拼出错的键。
+fn condition_key(literal: &SyntaxToken, parent: &syntax::SyntaxNode) -> Option<PropertyUse> {
+    let arg = if parent.kind() == SyntaxKind::ARRAY_INITIALIZER {
+        parent.parent()?
+    } else {
+        parent.clone()
+    };
+    let arg = ast::AnnotationArg::cast(arg)?;
+    if !arg
+        .name_ref()
+        .is_none_or(|n| matches!(n.text().as_str(), "name" | "value"))
+    {
+        return None;
+    }
+    let annotation = ast::Annotation::cast(arg.syntax().parent()?.parent()?)?;
+    if annotation.name()?.segments().last()?.as_str() != "ConditionalOnProperty" {
+        return None;
+    }
+    let (name, name_range) = literal_content(literal)?;
+    let mut prefix = String::new();
+    let mut names = 0;
+    for arg in annotation.arg_list()?.args() {
+        let attr = arg.name_ref().map(|n| n.text());
+        if matches!(attr.as_deref(), None | Some("name" | "value")) {
+            let empty_array = matches!(
+                arg.value_expr(),
+                Some(ast::Expr::ArrayInitializer(array)) if array.syntax().children().next().is_none()
+            );
+            if !empty_array {
+                names += 1;
+            }
+        }
+        if attr.as_deref() == Some("prefix") {
+            let ast::Expr::Literal(value) = arg.value_expr()? else {
+                return None;
+            };
+            // Java 的 `String.trim()`：只去掉不大于空格的字符
+            prefix = literal_content(&value.token()?)?
+                .0
+                .trim_matches(|c| c <= ' ')
+                .to_owned();
+        }
+    }
+    // `name` 和 `value` 都写了时 Spring 直接报错，不算引用
+    if names > 1 {
+        return None;
+    }
+    // Spring 用 `StringUtils.hasText` 决定补不补 `.`，它按 `Character.isWhitespace` 判断，
+    // 和 Rust 的空白不完全一样：有非 ASCII 空白时不认
+    if prefix.chars().any(|c| c.is_whitespace() && !c.is_ascii()) {
+        return None;
+    }
+    if !prefix.is_empty() && !prefix.ends_with('.') {
+        prefix.push('.');
+    }
+    Some(PropertyUse::Condition(
+        Placeholder {
+            key: prefix + name,
+            key_range: name_range,
+            has_default: true,
+        },
+        annotation,
+    ))
+}
+
+/// 字符串字面量引号里面的文本和范围（还没写完、没有结尾引号的也算）；有转义时返回 `None`。
+fn literal_content(literal: &SyntaxToken) -> Option<(&str, TextRange)> {
+    if literal.kind() != SyntaxKind::STRING_LITERAL {
+        return None;
+    }
+    let text = literal.text();
+    let inner = text.strip_prefix('"')?;
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
+    if inner.contains('\\') {
+        return None;
+    }
+    let start = usize::from(literal.text_range().start()) + 1;
+    Some((inner, range(start, start + inner.len())))
+}
+
+/// 注解是 Spring Boot 的 `@ConditionalOnProperty`（按导入解析，不只看简单名）。
+pub fn is_conditional_on_property(
+    db: &dyn Db,
+    sema: &hir::Semantics<'_>,
+    file: base_db::SourceFile,
+    annotation: &ast::Annotation,
+) -> bool {
+    let Some(name) = annotation.name() else {
+        return false;
+    };
+    let scope = sema.type_scope(file, annotation.syntax());
+    matches!(
+        hir::resolve_type_path(db, &scope, &name.segments()),
+        Some(hir::TypeNs::Class(class)) if class.binary_name(db) == CONDITIONAL_ON_PROPERTY
+    )
+}
+
 /// 接收者的类型是 Spring 的 `Environment` / `PropertyResolver` 一族。
 pub fn is_environment(
     db: &dyn Db,
@@ -457,10 +567,29 @@ pub fn is_environment(
 }
 
 /// 光标处引用的配置项：占位符（或 `getProperty` 的键）以及文件所在的模块。
+/// 补全用这个：`@ConditionalOnProperty` 的名字可能要拼上 `prefix`，不能直接替换成完整键。
 pub fn property_at(
     db: &dyn Db,
     file: base_db::SourceFile,
     offset: TextSize,
+) -> Option<(Placeholder, Option<ModuleId>)> {
+    reference_at(db, file, offset, false)
+}
+
+/// 光标处引用的配置项，`@ConditionalOnProperty` 的名字也算（跳转、悬停用）。
+pub fn property_reference_at(
+    db: &dyn Db,
+    file: base_db::SourceFile,
+    offset: TextSize,
+) -> Option<(Placeholder, Option<ModuleId>)> {
+    reference_at(db, file, offset, true)
+}
+
+fn reference_at(
+    db: &dyn Db,
+    file: base_db::SourceFile,
+    offset: TextSize,
+    conditions: bool,
 ) -> Option<(Placeholder, Option<ModuleId>)> {
     let root = base_db::parse(db, file).syntax_node();
     let token = root
@@ -472,12 +601,64 @@ pub fn property_at(
             .into_iter()
             .find(|p| p.key_range.contains_inclusive(offset))?,
         PropertyUse::Lookup(p) => p.key_range.contains_inclusive(offset).then_some(p)?,
+        PropertyUse::Condition(p, annotation) => (conditions
+            && p.key_range.contains_inclusive(offset)
+            && is_conditional_on_property(db, &sema, file, &annotation))
+        .then_some(p)?,
     };
-    let module = match base_db::file_entry(db, file.file_id(db))?.kind {
-        base_db::FileKind::Workspace { module, .. } => module,
-        base_db::FileKind::Library { .. } => return None,
-    };
-    Some((found, module))
+    Some((found, workspace_module(db, file)?))
+}
+
+/// 工作区文件所在的模块（外层 `None` 表示是依赖库里的文件）。
+fn workspace_module(db: &dyn Db, file: base_db::SourceFile) -> Option<Option<ModuleId>> {
+    match base_db::file_entry(db, file.file_id(db))?.kind {
+        base_db::FileKind::Workspace { module, .. } => Some(module),
+        base_db::FileKind::Library { .. } => None,
+    }
+}
+
+/// 文件里引用配置键 `key`（宽松绑定）的地方：`@Value` 的占位符、`Environment` 的查找、
+/// `@ConditionalOnProperty` 的名字。和 [`property_reference_at`] 认的是同一批写法。
+pub fn property_references_in_file(
+    db: &dyn Db,
+    file: base_db::SourceFile,
+    key: &str,
+) -> Vec<TextRange> {
+    let text = file.text(db);
+    if !text.contains("Value") && !text.contains("Property") {
+        return Vec::new();
+    }
+    let wanted = canonical(key);
+    let matches = |p: &Placeholder| canonical(&p.key) == wanted;
+    let sema = hir::Semantics::new(db);
+    let root = base_db::parse(db, file).syntax_node();
+    let mut out = Vec::new();
+    for token in root
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == SyntaxKind::STRING_LITERAL)
+    {
+        // 接收者的类型推断放到键匹配之后再做
+        match property_use(&token, |_| true) {
+            Some(PropertyUse::Value(list)) => {
+                out.extend(list.iter().filter(|p| matches(p)).map(|p| p.key_range));
+            }
+            Some(PropertyUse::Lookup(p)) if matches(&p) => {
+                if let Some(PropertyUse::Lookup(p)) =
+                    property_use(&token, |r| is_environment(db, &sema, file, r))
+                {
+                    out.push(p.key_range);
+                }
+            }
+            Some(PropertyUse::Condition(p, annotation))
+                if matches(&p) && is_conditional_on_property(db, &sema, file, &annotation) =>
+            {
+                out.push(p.key_range);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// 和 `key` 匹配的配置项（宽松绑定）。

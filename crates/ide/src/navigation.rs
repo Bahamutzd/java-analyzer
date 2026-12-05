@@ -302,7 +302,9 @@ pub(crate) fn goto_definition(
     position: FilePosition,
 ) -> Option<RangeInfo<Vec<NavigationTarget>>> {
     let file = position_file(db, position)?;
-    if let Some((placeholder, module)) = ide_db::spring::property_at(db, file, position.offset) {
+    if let Some((placeholder, module)) =
+        ide_db::spring::property_reference_at(db, file, position.offset)
+    {
         let targets = ide_db::spring::matching_properties(db, module, &placeholder.key)
             .into_iter()
             .map(|property| NavigationTarget {

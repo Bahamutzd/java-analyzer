@@ -1,7 +1,8 @@
 //! Spring Boot 配置文件（`application*.properties` / `.yml`）里的悬停和跳转：
 //! 键的类型、默认值、说明，以及跳到绑定它的 `@ConfigurationProperties` 成员（或依赖库里的类）。
+//! 从键出发查引用：Java 代码里引用这个键的地方。
 
-use base_db::{Db, ResourceFile};
+use base_db::{Db, ModuleId, ResourceFile};
 use hir::{Definition, FieldId, MethodId};
 use ide_db::{
     javadoc::javadoc_to_markdown,
@@ -13,6 +14,7 @@ use syntax::TextSize;
 use crate::{
     hover::HoverResult,
     navigation::{to_nav, NavigationTarget},
+    references::ReferenceItem,
     RangeInfo,
 };
 
@@ -184,4 +186,58 @@ pub(crate) fn goto_definition(
         range,
         info: to_nav(db, &def).into_iter().collect(),
     })
+}
+
+/// 光标所在配置键的引用：工作区里能看到这个配置文件的 Java 文件中，跳转到定义会落到这个键的
+/// 那些地方（`@Value` 的占位符、`Environment` 的查找、`@ConditionalOnProperty` 的名字）。
+pub(crate) fn find_all_refs(
+    db: &dyn Db,
+    resource: &ResourceFile,
+    offset: TextSize,
+    include_declaration: bool,
+) -> Option<Vec<ReferenceItem>> {
+    // 只认跳转能落到的配置项：YAML 里只有子键的父键、空值的键不算
+    let mut properties = Vec::new();
+    spring::parse_resource(resource, &mut properties);
+    let property = properties
+        .into_iter()
+        .find(|p| p.key_range.contains_inclusive(offset))?;
+    let mut sees_resource: rustc_hash::FxHashMap<Option<ModuleId>, bool> = Default::default();
+    let mut res = Vec::new();
+    for (file_id, file) in base_db::workspace(db).files(db).workspace_files() {
+        db.unwind_if_revision_cancelled();
+        let module = match base_db::file_entry(db, file_id).map(|e| e.kind) {
+            Some(base_db::FileKind::Workspace { module, .. }) => module,
+            _ => continue,
+        };
+        let visible = *sees_resource.entry(module).or_insert_with(|| {
+            spring::visible_resources(db, module)
+                .iter()
+                .any(|r| r.file_id == resource.file_id)
+        });
+        if !visible {
+            continue;
+        }
+        res.extend(
+            spring::property_references_in_file(db, file, &property.key)
+                .into_iter()
+                .map(|range| ReferenceItem {
+                    file_id,
+                    range,
+                    is_write: false,
+                    is_declaration: false,
+                }),
+        );
+    }
+    if include_declaration {
+        res.push(ReferenceItem {
+            file_id: resource.file_id,
+            range: property.key_range,
+            is_write: false,
+            is_declaration: true,
+        });
+    }
+    res.sort_by_key(|item| (item.file_id, item.range.start()));
+    res.dedup_by_key(|item| (item.file_id, item.range));
+    Some(res)
 }

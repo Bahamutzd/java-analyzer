@@ -196,7 +196,9 @@ fn bind_method_params(
 
 pub(crate) fn hover(db: &dyn Db, position: FilePosition) -> Option<RangeInfo<HoverResult>> {
     let file = position_file(db, position)?;
-    if let Some((placeholder, module)) = ide_db::spring::property_at(db, file, position.offset) {
+    if let Some((placeholder, module)) =
+        ide_db::spring::property_reference_at(db, file, position.offset)
+    {
         let found = ide_db::spring::matching_properties(db, module, &placeholder.key);
         if found.is_empty() {
             return None;

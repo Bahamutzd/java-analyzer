@@ -1411,6 +1411,76 @@ fn spring_config_file_completion_hover_and_diagnostics() {
     client.shutdown();
 }
 
+const CONDITIONAL_ON_PROPERTY: &str = "package org.springframework.boot.autoconfigure.condition;\n\npublic @interface ConditionalOnProperty {\n    String[] value() default {};\n    String prefix() default \"\";\n    String[] name() default {};\n    String havingValue() default \"\";\n}\n";
+
+#[test]
+fn spring_config_key_references_include_conditional_on_property() {
+    let config = "petclinic.security.enable=true\n";
+    let enabled = "package app;\n\nimport org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;\n\n@ConditionalOnProperty(name = \"petclinic.security.enable\", havingValue = \"true\")\nclass BasicAuthenticationConfig {}\n";
+    let disabled = "package app;\n\nimport org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;\n\n@ConditionalOnProperty(prefix = \"petclinic.security\", value = {\"enable\"}, havingValue = \"false\")\nclass DisableSecurityConfig {\n    String text = \"petclinic.security.enable\";\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/BasicAuthenticationConfig.java", enabled),
+        ("src/app/DisableSecurityConfig.java", disabled),
+        (
+            "src/org/springframework/boot/autoconfigure/condition/ConditionalOnProperty.java",
+            CONDITIONAL_ON_PROPERTY,
+        ),
+        ("src/main/resources/application.properties", config),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/main/resources/application.properties");
+    client.notify_raw(
+        lsp_types::notification::DidOpenTextDocument::METHOD,
+        json!({ "textDocument": { "uri": url, "languageId": "jproperties", "version": 1, "text": config } }),
+    );
+
+    // 工程导入是异步的：反复请求直到两个注解都找到
+    let params = json!({
+        "textDocument": { "uri": url },
+        "position": position_of(config, "security", 0, 2),
+        "context": { "includeDeclaration": false },
+    });
+    let mut found = Vec::new();
+    for () in polling() {
+        let references = client.request_raw("textDocument/references", params.clone());
+        found = references.as_array().cloned().unwrap_or_default();
+        if found.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut locations: Vec<(String, Value)> = found
+        .iter()
+        .map(|l| {
+            (
+                l["uri"].as_str().unwrap_or_default().to_owned(),
+                l["range"]["start"].clone(),
+            )
+        })
+        .collect();
+    locations.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        locations,
+        vec![
+            (
+                project
+                    .url("src/app/BasicAuthenticationConfig.java")
+                    .to_string(),
+                position_of(enabled, "petclinic", 0, 0),
+            ),
+            (
+                project
+                    .url("src/app/DisableSecurityConfig.java")
+                    .to_string(),
+                position_of(disabled, "\"enable\"", 0, 1),
+            ),
+        ],
+        "{found:?}"
+    );
+    client.shutdown();
+}
+
 #[test]
 fn new_empty_file_gets_package_and_class() {
     let project = TempProject::new(&[
