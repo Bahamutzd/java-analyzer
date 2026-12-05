@@ -18,7 +18,7 @@ Members, locals, static members, types (auto-import for types not yet imported),
 
 ## Information
 
-Hover (signature + Javadoc; on a call, the signature with the receiver's type arguments and the inferred method type arguments substituted, e.g. `Integer get(Object key)` on a `Map<String, Integer>`, followed by the declared one; also for library classes that ship sources — missing sources jars are downloaded in the background on first navigation; values of constant fields and `final` locals, evaluated from constant expressions in source or read from class files), signature help, semantic tokens (full / range / delta)
+Hover (signature + Javadoc; the annotations written on the declaration, the arguments and ordinal of enum constants, the default of annotation elements, the methods a method overrides or implements (Overrides / Specified by), and the module, library (`group:artifact:version`) or JDK that declares it; on a call, the signature with the receiver's type arguments and the inferred method type arguments substituted, e.g. `Integer get(Object key)` on a `Map<String, Integer>`, followed by the declared one; also for library classes that ship sources — missing sources jars are downloaded in the background on first navigation; values of constant fields and `final` locals, evaluated from constant expressions in source or read from class files), signature help, semantic tokens (full / range / delta)
 
 ## Structure
 
