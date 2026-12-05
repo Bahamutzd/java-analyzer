@@ -23,26 +23,45 @@ fn change_signature(
         range: TextRange::empty(offset),
     };
     let update = crate::change_signature::change_signature(&fx.db, range, &tracker)?;
-    Some(update.change.map(|change| {
-        let mut res = Vec::new();
-        for (file_id, edits) in &change.edits {
-            let file = fx
-                .files
-                .iter()
-                .find(|f| f.file_id == *file_id)
-                .expect("修改了 fixture 之外的文件");
-            let mut text = file.source.text(&fx.db).to_string();
-            for edit in edits.iter().rev() {
-                text.replace_range(
-                    usize::from(edit.range.start())..usize::from(edit.range.end()),
-                    &edit.new_text,
-                );
-            }
-            res.push((file.path.clone(), text));
+    Some(update.change.map(|change| apply_change(&fx, &change)))
+}
+
+fn apply_change(fx: &test_fixture::Fixture, change: &crate::SourceChange) -> Vec<(String, String)> {
+    let mut res = Vec::new();
+    for (file_id, edits) in &change.edits {
+        let file = fx
+            .files
+            .iter()
+            .find(|f| f.file_id == *file_id)
+            .expect("修改了 fixture 之外的文件");
+        let mut text = file.source.text(&fx.db).to_string();
+        for edit in edits.iter().rev() {
+            text.replace_range(
+                usize::from(edit.range.start())..usize::from(edit.range.end()),
+                &edit.new_text,
+            );
         }
-        res.sort();
-        res
-    }))
+        res.push((file.path.clone(), text));
+    }
+    res.sort();
+    res
+}
+
+fn dialog_edit(
+    fx: &test_fixture::Fixture,
+    request: &mut crate::ChangeSignatureRequest,
+) -> Result<Vec<(String, String)>, String> {
+    let (file_id, offset) = fx
+        .cursor
+        .as_ref()
+        .map(|(file, offset)| (file.file_id, *offset))
+        .unwrap();
+    let change = crate::change_signature::change_signature_edit(
+        &fx.db,
+        crate::FilePosition { file_id, offset },
+        request,
+    )?;
+    Ok(apply_change(fx, &change))
 }
 
 fn file_text<'a>(files: &'a [(String, String)], path: &str) -> &'a str {
@@ -467,4 +486,362 @@ class Sub extends Base {
         "{text}"
     );
     assert!(text.contains("super.hello(who, times);"), "{text}");
+}
+
+#[test]
+fn dialog_info_reads_methods_and_constructors() {
+    let fx = fixture(
+        "interface Shape {\n    void sc$0ale(String label, double factor, Object... rest) throws java.io.IOException;\n}\n",
+    );
+    let (file_id, offset) = fx
+        .cursor
+        .as_ref()
+        .map(|(file, offset)| (file.file_id, *offset))
+        .unwrap();
+    let info = crate::change_signature::change_signature_info(
+        &fx.db,
+        crate::FilePosition { file_id, offset },
+    )
+    .unwrap();
+    assert!(!info.is_constructor);
+    assert_eq!(info.modifier, "public");
+    assert_eq!(info.return_type, "void");
+    assert_eq!(info.method_name, "scale");
+    assert_eq!(info.parameters[2].ty, "Object...");
+    assert_eq!(info.exceptions, ["java.io.IOException"]);
+
+    let fx = fixture("class Money {\n    Mon$0ey(long cents) {}\n}\n");
+    let (file_id, offset) = fx
+        .cursor
+        .as_ref()
+        .map(|(file, offset)| (file.file_id, *offset))
+        .unwrap();
+    let info = crate::change_signature::change_signature_info(
+        &fx.db,
+        crate::FilePosition { file_id, offset },
+    )
+    .unwrap();
+    assert!(info.is_constructor);
+    assert_eq!(info.return_type, "");
+    assert_eq!(info.method_name, "Money");
+}
+
+#[test]
+fn dialog_edit_adds_a_parameter_with_the_requested_default() {
+    let fx = fixture(
+        r#"
+class Shape {
+    /**
+     * @param label the label
+     * @param factor the factor
+     */
+    void sc$0ale(String label, double factor) {}
+    void run() { scale("x", 2.0); }
+}
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: String::new(),
+        return_type: "void".to_owned(),
+        method_name: "scale".to_owned(),
+        parameters: vec![
+            crate::ChangeSignatureParameterEdit {
+                name: "label".to_owned(),
+                ty: "String".to_owned(),
+                default_value: None,
+            },
+            crate::ChangeSignatureParameterEdit {
+                name: "factor".to_owned(),
+                ty: "double".to_owned(),
+                default_value: None,
+            },
+            crate::ChangeSignatureParameterEdit {
+                name: "round".to_owned(),
+                ty: "boolean".to_owned(),
+                default_value: Some("false".to_owned()),
+            },
+        ],
+        exceptions: Vec::new(),
+    };
+    let files = dialog_edit(&fx, &mut request).unwrap();
+    let text = file_text(&files, "/Main.java");
+    assert!(
+        text.contains("void scale(String label, double factor, boolean round)"),
+        "{text}"
+    );
+    assert!(text.contains("scale(\"x\", 2.0, false);"), "{text}");
+    assert!(text.contains("@param round"), "{text}");
+}
+
+#[test]
+fn dialog_edit_widens_overrides_and_updates_throws() {
+    let fx = fixture(
+        r#"
+class Base {
+    void sc$0ale(int x) {}
+}
+class Sub extends Base {
+    @Override
+    protected void scale(int x) {}
+}
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: "public".to_owned(),
+        return_type: "void".to_owned(),
+        method_name: "scale".to_owned(),
+        parameters: vec![crate::ChangeSignatureParameterEdit {
+            name: "x".to_owned(),
+            ty: "int".to_owned(),
+            default_value: None,
+        }],
+        exceptions: vec!["java.io.IOException".to_owned()],
+    };
+    let files = dialog_edit(&fx, &mut request).unwrap();
+    let text = file_text(&files, "/Main.java");
+    assert_eq!(
+        text.matches("public void scale(int x) throws java.io.IOException")
+            .count(),
+        2,
+        "{text}"
+    );
+}
+
+#[test]
+fn implicit_super_calls_get_the_new_arguments() {
+    let fx = fixture(
+        r#"
+class Base {
+    Base$0() {}
+}
+class Sub extends Base {
+    Sub() {
+    }
+}
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: true,
+        modifier: String::new(),
+        return_type: String::new(),
+        method_name: "Base".to_owned(),
+        parameters: vec![crate::ChangeSignatureParameterEdit {
+            name: "size".to_owned(),
+            ty: "int".to_owned(),
+            default_value: None,
+        }],
+        exceptions: Vec::new(),
+    };
+    let files = dialog_edit(&fx, &mut request).unwrap();
+    let text = file_text(&files, "/Main.java");
+    assert!(text.contains("Sub() {\n        super(0);\n    }"), "{text}");
+}
+
+#[test]
+fn lambdas_follow_the_new_parameter_list() {
+    let fx = fixture(
+        r#"
+interface Fn {
+    void app$0ly(int value);
+}
+class Main {
+    void run() {
+        Fn explicit = (int v) -> System.out.println(v);
+        Fn implicit = x -> System.out.println(x);
+    }
+}
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: String::new(),
+        return_type: "void".to_owned(),
+        method_name: "apply".to_owned(),
+        parameters: vec![
+            crate::ChangeSignatureParameterEdit {
+                name: "value".to_owned(),
+                ty: "String".to_owned(),
+                default_value: None,
+            },
+            crate::ChangeSignatureParameterEdit {
+                name: "twice".to_owned(),
+                ty: "boolean".to_owned(),
+                default_value: None,
+            },
+        ],
+        exceptions: Vec::new(),
+    };
+    let files = dialog_edit(&fx, &mut request).unwrap();
+    let text = file_text(&files, "/Main.java");
+    assert!(text.contains("(String v, boolean twice) ->"), "{text}");
+    assert!(text.contains("(x, twice) ->"), "{text}");
+}
+
+#[test]
+fn javadoc_links_follow_the_new_signature() {
+    let fx = fixture(
+        r#"
+class Shape {
+    /** See {@link #sc$0ale(double, String)} and {@link Shape#scale(double, String)}. */
+    void scale(double factor, String label) {}
+}
+class Other {
+    /** Calls {@link Shape#scale(double, String)}. */
+    void run() {}
+}
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: String::new(),
+        return_type: "void".to_owned(),
+        method_name: "scale".to_owned(),
+        parameters: vec![
+            crate::ChangeSignatureParameterEdit {
+                name: "label".to_owned(),
+                ty: "String".to_owned(),
+                default_value: None,
+            },
+            crate::ChangeSignatureParameterEdit {
+                name: "factor".to_owned(),
+                ty: "int".to_owned(),
+                default_value: None,
+            },
+        ],
+        exceptions: Vec::new(),
+    };
+    let files = dialog_edit(&fx, &mut request).unwrap();
+    let shape = file_text(&files, "/Main.java");
+    assert!(shape.contains("{@link #scale(String, int)}"), "{shape}");
+    assert!(
+        shape.contains("{@link Shape#scale(String, int)}"),
+        "{shape}"
+    );
+    let other = file_text(&files, "/Main.java");
+    assert!(
+        other.contains("{@link Shape#scale(String, int)}"),
+        "{other}"
+    );
+}
+
+#[test]
+fn explicit_type_arguments_are_dropped_when_the_method_stops_being_generic() {
+    let files = change_signature(
+        r#"
+class Util {
+    void sc$0ale(String value) {}
+    void run() { this.<String>scale("x"); }
+}
+"#,
+        &[("void scale(String value)", "<T> void scale(T value)")],
+    )
+    .unwrap()
+    .unwrap();
+    let text = file_text(&files, "/Main.java");
+    assert!(text.contains("this.scale(\"x\");"), "{text}");
+}
+
+#[test]
+fn keeps_method_reference_arguments_when_a_parameter_is_added() {
+    let fx = fixture(
+        r#"
+import java.util.function.BiFunction;
+class ObjectUtils {
+    static <T> T getIfNull(T object, T defaultValue) { return object; }
+    static <T> T getOrDefault(T object, T defaultValue) { return object; }
+    static void asser$0tNotNull(BiFunction<Object, Object, Object> getter) {
+        getter.apply(null, null);
+    }
+    static void run() {
+        assertNotNull(ObjectUtils::getOrDefault);
+        assertNotNull(ObjectUtils::getIfNull);
+    }
+}
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: String::new(),
+        return_type: "void".to_owned(),
+        method_name: "assertNotNull".to_owned(),
+        parameters: vec![
+            crate::ChangeSignatureParameterEdit {
+                name: "getter".to_owned(),
+                ty: "BiFunction<Object, Object, Object>".to_owned(),
+                default_value: None,
+            },
+            crate::ChangeSignatureParameterEdit {
+                name: "description".to_owned(),
+                ty: "String".to_owned(),
+                default_value: None,
+            },
+        ],
+        exceptions: Vec::new(),
+    };
+    let files = dialog_edit(&fx, &mut request).unwrap();
+    let text = file_text(&files, "/Main.java");
+    assert!(
+        text.contains("assertNotNull(ObjectUtils::getOrDefault, null);"),
+        "{text}"
+    );
+    assert!(
+        text.contains("assertNotNull(ObjectUtils::getIfNull, null);"),
+        "{text}"
+    );
+    assert!(text.contains("static <T> T getIfNull"), "{text}");
+}
+
+#[test]
+fn dialog_edit_keeps_parameter_annotations_and_final() {
+    let fx = fixture(
+        r#"
+class Shape {
+    void sc$0ale(final @Deprecated String label) {}
+}
+"#,
+    );
+    let mut request = crate::ChangeSignatureRequest {
+        is_constructor: false,
+        modifier: String::new(),
+        return_type: "void".to_owned(),
+        method_name: "scale".to_owned(),
+        parameters: vec![
+            crate::ChangeSignatureParameterEdit {
+                name: "label".to_owned(),
+                ty: "String".to_owned(),
+                default_value: None,
+            },
+            crate::ChangeSignatureParameterEdit {
+                name: "round".to_owned(),
+                ty: "boolean".to_owned(),
+                default_value: Some("false".to_owned()),
+            },
+        ],
+        exceptions: Vec::new(),
+    };
+    let files = dialog_edit(&fx, &mut request).unwrap();
+    let text = file_text(&files, "/Main.java");
+    assert!(
+        text.contains("void scale(final @Deprecated String label, boolean round)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn explicit_type_arguments_are_dropped_when_only_the_type_parameter_is_removed() {
+    let files = change_signature(
+        r#"
+class Util {
+    void sc$0ale(String value) {}
+    void run() { this.<String>scale("x"); }
+}
+"#,
+        &[("void scale(String value)", "<T> void scale(String value)")],
+    )
+    .unwrap()
+    .unwrap();
+    let text = file_text(&files, "/Main.java");
+    assert!(text.contains("this.scale(\"x\");"), "{text}");
 }

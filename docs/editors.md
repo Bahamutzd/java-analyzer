@@ -429,6 +429,61 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 指向冲突代码。只有问题使重构完全不可行时 `edit` 才是 `null`；文档在两步之间被改动时，
 客户端应重新调用 `Edit`。
 
+### `java-analyzer/changeSignatureInfo` / `java-analyzer/changeSignature`
+
+给有对话框的客户端分两步修改方法或构造器的签名。两个请求都在 `capabilities.experimental`
+里声明；服务器不保存状态，`changeSignature` 用当前文档内容重新计算，不依赖 Info 是否
+被调用过。
+
+`Info` 的参数和结果：
+
+```jsonc
+// 参数：光标放在方法或构造器的声明上（方法体里不算）
+{ "textDocument": { "uri": "file:///w/src/app/Shape.java" }, "position": { "line": 4, "character": 18 } }
+// 结果：对话框要显示的当前签名；光标不在声明上时为 null
+{
+  "isConstructor": false,
+  "modifier": "public",              // public | protected | private | ""
+  "returnType": "void",              // 构造器为空
+  "methodName": "scale",             // 构造器是类名
+  "parameters": [
+    { "name": "label", "type": "String" },
+    { "name": "args", "type": "Object..." }
+  ],
+  "exceptions": ["java.io.IOException"]
+}
+```
+
+`Edit` 的参数是上面的光标加上新的签名。`defaultValue` 只对对话框新增的形参发送；已有的
+形参不传。服务器先按名字、再按位置把请求里的形参对应到当前声明上，所以 Edit 是幂等的：
+
+```jsonc
+{
+  "textDocument": { "uri": "file:///w/src/app/Shape.java" },
+  "position": { "line": 4, "character": 18 },
+  "isConstructor": false,
+  "modifier": "public",
+  "returnType": "void",
+  "methodName": "scale",
+  "parameters": [
+    { "name": "label", "type": "String" },
+    { "name": "round", "type": "boolean", "defaultValue": "false" }
+  ],
+  "exceptions": ["java.io.IOException"]
+}
+```
+
+结果里的 `edit` 是普通的 LSP `WorkspaceEdit`；`problems` 的格式和 Extract Interface 相同。
+新增形参在调用处优先用 `defaultValue`，没有时用作用域里同名且类型相容的变量，最后用类型的
+默认值（`null`、`0`、`false` …）。重构会一起改覆写链上的声明、调用处（包括 `super(...)` /
+`this(...)`、`new`、枚举常量的实参）、子类构造器里隐式的 `super()`、实现函数式接口方法的
+lambda、文档注释里的 `@param` 和 `{@link}` / `{@linkplain}` 引用。方法不再是泛型时，调用处的显式
+类型实参一并去掉。
+
+以下情况只返回 error，不返回编辑：删除的实参有副作用、调换顺序会改变副作用的先后、方法引用
+和新的形参列表对不上、方法仍是泛型但类型形参个数变了、子类没有声明构造器因而无法给隐式的
+`super()` 补实参。增加受检异常时声明会更新，但调用处需要手动加 `throws` 或 `try`。
+
 ## 调试（Debug Adapter Protocol）
 
 `java-analyzer dap` 在标准输入输出上运行一个调试适配器（DAP，分帧方式和 LSP 一样）。

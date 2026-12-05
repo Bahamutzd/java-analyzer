@@ -456,6 +456,8 @@ impl GlobalState {
                 || request.method == lsp_ext::SpringBeanMarkers::METHOD
                 || request.method == lsp_ext::ExtractInterfaceInfo::METHOD
                 || request.method == lsp_ext::ExtractInterface::METHOD
+                || request.method == lsp_ext::ChangeSignatureInfo::METHOD
+                || request.method == lsp_ext::ChangeSignature::METHOD
                 || request.method == project_classpath::METHOD)
         {
             self.deferred_requests.push(request);
@@ -527,6 +529,8 @@ impl GlobalState {
             .on::<lsp_ext::SourceOrigin>(Tier::Normal, handlers::source_origin)
             .on::<lsp_ext::ExtractInterfaceInfo>(Tier::Normal, handlers::extract_interface_info)
             .on::<lsp_ext::ExtractInterface>(Tier::Normal, handlers::extract_interface)
+            .on::<lsp_ext::ChangeSignatureInfo>(Tier::Normal, handlers::change_signature_info)
+            .on::<lsp_ext::ChangeSignature>(Tier::Normal, handlers::change_signature)
             .finish();
     }
 

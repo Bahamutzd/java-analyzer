@@ -2622,3 +2622,78 @@ fn extract_interface_info_and_edit() {
     assert_eq!(result["problems"][0]["severity"], "error");
     client.shutdown();
 }
+
+#[test]
+fn change_signature_info_and_edit() {
+    let project = TempProject::new(&[
+        (
+            "src/app/Shape.java",
+            "package app;\npublic class Shape {\n    public void scale(String label, double factor) {}\n    public Shape(int size) {}\n}\n",
+        ),
+        (
+            "src/app/Main.java",
+            "package app;\nclass Main {\n    void run(Shape shape) { shape.scale(\"x\", 2.0); }\n}\n",
+        ),
+    ]);
+    let mut client = Client::start(&project.root, json!({}));
+    let url = project.url("src/app/Shape.java");
+    let text = std::fs::read_to_string(project.path("src/app/Shape.java")).unwrap();
+    client.open(&url, &text);
+
+    let info = client.request_raw(
+        "java-analyzer/changeSignatureInfo",
+        json!({ "textDocument": { "uri": url }, "position": { "line": 2, "character": 16 } }),
+    );
+    assert_eq!(info["isConstructor"], false);
+    assert_eq!(info["modifier"], "public");
+    assert_eq!(info["returnType"], "void");
+    assert_eq!(info["methodName"], "scale");
+    assert_eq!(info["parameters"][1]["type"], "double");
+    assert_eq!(info["exceptions"], json!([]));
+
+    let ctor = client.request_raw(
+        "java-analyzer/changeSignatureInfo",
+        json!({ "textDocument": { "uri": url }, "position": { "line": 3, "character": 18 } }),
+    );
+    assert_eq!(ctor["isConstructor"], true);
+    assert_eq!(ctor["returnType"], "");
+    assert_eq!(ctor["methodName"], "Shape");
+
+    let result = client.request_raw(
+        "java-analyzer/changeSignature",
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": 2, "character": 16 },
+            "isConstructor": false,
+            "modifier": "public",
+            "returnType": "void",
+            "methodName": "scale",
+            "parameters": [
+                { "name": "label", "type": "String" },
+                { "name": "factor", "type": "double" },
+                { "name": "round", "type": "boolean", "defaultValue": "false" },
+            ],
+            "exceptions": [],
+        }),
+    );
+    assert_eq!(result["problems"], json!([]));
+    let json = serde_json::to_string(&result).unwrap();
+    assert!(json.contains("boolean round"), "{json}");
+    assert!(json.contains("2.0, false"), "{json}");
+
+    // 非法的新签名只返回问题，编辑为 null
+    let refused = client.request_raw(
+        "java-analyzer/changeSignature",
+        json!({
+            "textDocument": { "uri": url },
+            "position": { "line": 2, "character": 16 },
+            "modifier": "public",
+            "returnType": "",
+            "methodName": "scale",
+            "parameters": [],
+        }),
+    );
+    assert_eq!(refused["edit"], Value::Null);
+    assert_eq!(refused["problems"][0]["severity"], "error");
+    client.shutdown();
+}

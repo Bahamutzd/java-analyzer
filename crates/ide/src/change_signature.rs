@@ -53,6 +53,44 @@ pub struct SignatureUpdate {
     pub change: Result<SourceChange, String>,
 }
 
+/// 对话框里的一个形参。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSignatureParameter {
+    pub name: String,
+    /// 类型原文；可变参数以 `...` 结尾
+    pub ty: String,
+}
+
+/// 对话框里修改后的一个形参。只有新增的形参带 `default_value`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSignatureParameterEdit {
+    pub name: String,
+    pub ty: String,
+    pub default_value: Option<String>,
+}
+
+/// `changeSignatureInfo` 的结果：对话框要显示的内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSignatureInfo {
+    pub is_constructor: bool,
+    pub modifier: String,
+    pub return_type: String,
+    pub method_name: String,
+    pub parameters: Vec<ChangeSignatureParameter>,
+    pub exceptions: Vec<String>,
+}
+
+/// `changeSignature` 的参数。服务器用它和当前声明重新计算修改，不保存 Info 的状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSignatureRequest {
+    pub is_constructor: bool,
+    pub modifier: String,
+    pub return_type: String,
+    pub method_name: String,
+    pub parameters: Vec<ChangeSignatureParameterEdit>,
+    pub exceptions: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
 // 签名
 // ---------------------------------------------------------------------------
@@ -63,6 +101,8 @@ struct SigParam {
     ty: String,
     name: String,
     varargs: bool,
+    /// 对话框给新增形参的默认实参；Info 不返回它
+    default: Option<String>,
     node: ast::Param,
 }
 
@@ -72,6 +112,173 @@ struct Sig {
     name: String,
     ret: Option<String>,
     params: Vec<SigParam>,
+    type_params: Vec<String>,
+    /// 访问权限；从编辑前的签名头解析时为 `None`（旧签名头不含修饰符）
+    visibility: Option<String>,
+    /// `throws` 的类型；从编辑前的签名头解析且没有 `throws` 时为 `None`
+    throws: Option<Vec<String>>,
+}
+
+fn visibility_of(decl: &SyntaxNode) -> String {
+    let modifiers = match decl.kind() {
+        SyntaxKind::METHOD_DECL => {
+            ast::MethodDecl::cast(decl.clone()).and_then(|m| m.modifier_list())
+        }
+        SyntaxKind::CONSTRUCTOR_DECL => {
+            ast::ConstructorDecl::cast(decl.clone()).and_then(|c| c.modifier_list())
+        }
+        _ => None,
+    };
+    let Some(modifiers) = modifiers else {
+        return String::new();
+    };
+    if modifiers.has(SyntaxKind::PUBLIC_KW) {
+        "public".to_owned()
+    } else if modifiers.has(SyntaxKind::PROTECTED_KW) {
+        "protected".to_owned()
+    } else if modifiers.has(SyntaxKind::PRIVATE_KW) {
+        "private".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn type_params_of(decl: &SyntaxNode) -> Vec<String> {
+    let params = match decl.kind() {
+        SyntaxKind::METHOD_DECL => {
+            ast::MethodDecl::cast(decl.clone()).and_then(|m| m.type_param_list())
+        }
+        SyntaxKind::CONSTRUCTOR_DECL => {
+            ast::ConstructorDecl::cast(decl.clone()).and_then(|c| c.type_param_list())
+        }
+        _ => None,
+    };
+    params
+        .map(|list| {
+            list.type_params()
+                .map(|param| param.syntax().text().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn throws_of(decl: &SyntaxNode) -> Option<Vec<String>> {
+    let clause = match decl.kind() {
+        SyntaxKind::METHOD_DECL => {
+            ast::MethodDecl::cast(decl.clone()).and_then(|m| m.throws_clause())
+        }
+        SyntaxKind::CONSTRUCTOR_DECL => {
+            ast::ConstructorDecl::cast(decl.clone()).and_then(|c| c.throws_clause())
+        }
+        _ => None,
+    }?;
+    Some(
+        clause
+            .types()
+            .map(|ty| ty.syntax().text().to_string().trim().to_owned())
+            .collect(),
+    )
+}
+
+fn visibility_rank(visibility: &str) -> u8 {
+    match visibility {
+        "private" => 0,
+        "" => 1,
+        "protected" => 2,
+        "public" => 3,
+        _ => 1,
+    }
+}
+
+/// 把声明改成 `new_view` 的可见性；去掉时连同后面的一个空白一起删掉。
+fn visibility_edit(text: &str, decl: &SyntaxNode, new_view: &str) -> Option<(TextRange, String)> {
+    let modifiers = match decl.kind() {
+        SyntaxKind::METHOD_DECL => {
+            ast::MethodDecl::cast(decl.clone()).and_then(|m| m.modifier_list())
+        }
+        SyntaxKind::CONSTRUCTOR_DECL => {
+            ast::ConstructorDecl::cast(decl.clone()).and_then(|c| c.modifier_list())
+        }
+        _ => None,
+    };
+    let current = modifiers.as_ref().and_then(|modifiers| {
+        modifiers.keywords().find(|token| {
+            matches!(
+                token.kind(),
+                SyntaxKind::PUBLIC_KW | SyntaxKind::PROTECTED_KW | SyntaxKind::PRIVATE_KW
+            )
+        })
+    });
+    if let Some(token) = current {
+        let range = token.text_range();
+        if new_view.is_empty() {
+            let mut end = usize::from(range.end());
+            while end < text.len() && matches!(text.as_bytes()[end], b' ' | b'\t') {
+                end += 1;
+            }
+            return Some((
+                TextRange::new(range.start(), TextSize::from(end as u32)),
+                String::new(),
+            ));
+        }
+        return Some((range, new_view.to_owned()));
+    }
+    if new_view.is_empty() {
+        return None;
+    }
+    let (at, text) = match modifiers {
+        Some(modifiers) => match modifiers.annotations().last() {
+            Some(annotation) => (
+                annotation.syntax().text_range().end(),
+                format!(" {new_view}"),
+            ),
+            None => (
+                modifiers.syntax().text_range().start(),
+                format!("{new_view} "),
+            ),
+        },
+        None => (decl.text_range().start(), format!("{new_view} ")),
+    };
+    Some((TextRange::empty(at), text))
+}
+
+/// 把声明的 `throws` 换成 `exceptions`；`exceptions` 为空时去掉整个子句。
+fn throws_edit(
+    text: &str,
+    decl: &SyntaxNode,
+    exceptions: &[String],
+) -> Option<(TextRange, String)> {
+    let clause = match decl.kind() {
+        SyntaxKind::METHOD_DECL => {
+            ast::MethodDecl::cast(decl.clone()).and_then(|m| m.throws_clause())
+        }
+        SyntaxKind::CONSTRUCTOR_DECL => {
+            ast::ConstructorDecl::cast(decl.clone()).and_then(|c| c.throws_clause())
+        }
+        _ => None,
+    };
+    if let Some(clause) = clause {
+        let range = clause.syntax().text_range();
+        if exceptions.is_empty() {
+            let mut start = usize::from(range.start());
+            while start > 0 && matches!(text.as_bytes()[start - 1], b' ' | b'\t') {
+                start -= 1;
+            }
+            return Some((
+                TextRange::new(TextSize::from(start as u32), range.end()),
+                String::new(),
+            ));
+        }
+        return Some((range, format!("throws {}", exceptions.join(", "))));
+    }
+    if exceptions.is_empty() {
+        return None;
+    }
+    let at = header_range(decl)?.end();
+    Some((
+        TextRange::empty(at),
+        format!(" throws {}", exceptions.join(", ")),
+    ))
 }
 
 /// 比较用：去掉不影响含义的空白。
@@ -125,6 +332,7 @@ fn sig_of(decl: &SyntaxNode) -> Option<Sig> {
             ty: format!("{ty}{}", "[]".repeat(param.extra_dims())),
             name: param.name()?.text().to_string(),
             varargs: param.is_varargs(),
+            default: None,
             node: param,
         });
     }
@@ -133,10 +341,13 @@ fn sig_of(decl: &SyntaxNode) -> Option<Sig> {
         name,
         ret,
         params,
+        type_params: type_params_of(decl),
+        visibility: Some(visibility_of(decl)),
+        throws: Some(throws_of(decl).unwrap_or_default()),
     })
 }
 
-/// 解析记下的旧签名头。
+/// 解析一段签名头。返回的形参节点拥有自己的语法树，调用方可以继续使用。
 fn parse_header(header: &str) -> Option<Sig> {
     let text = format!("class __Old {{\n{header} {{}}\n}}\n");
     let root = ast::CompilationUnit::parse(&text).syntax_node();
@@ -146,7 +357,13 @@ fn parse_header(header: &str) -> Option<Sig> {
             SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
         )
     })?;
-    sig_of(&decl)
+    let mut sig = sig_of(&decl)?;
+    // 宿主记下的旧签名头不含修饰符；`throws` 只在签名头里写了的时候才算数
+    sig.visibility = None;
+    if throws_of(&decl).is_none() {
+        sig.throws = None;
+    }
+    Some(sig)
 }
 
 impl Sig {
@@ -157,6 +374,15 @@ impl Sig {
             && self.params.iter().zip(&other.params).all(|(a, b)| {
                 a.name == b.name && a.varargs == b.varargs && normalize(&a.ty) == normalize(&b.ty)
             })
+            && self.type_params.len() == other.type_params.len()
+            && self
+                .visibility
+                .as_ref()
+                .is_none_or(|v| other.visibility.as_ref() == Some(v))
+            && self
+                .throws
+                .as_ref()
+                .is_none_or(|t| other.throws.as_ref() == Some(t))
     }
 
     fn fits(&self, arg_count: usize) -> bool {
@@ -307,6 +533,25 @@ impl Edits {
             )
         });
         self.rewrites.dedup_by(|a, b| a.0 == b.0 && a.2 == b.2);
+        // 刚好落在另一处替换起点的空插入（例如在签名头前补 `public `）合并到那处替换前面。
+        let mut merged: Vec<(FileId, SourceFile, Rewrite)> =
+            Vec::with_capacity(self.rewrites.len());
+        for (file_id, file, rewrite) in std::mem::take(&mut self.rewrites) {
+            if rewrite.range.is_empty() {
+                if let Some((_, _, host)) = merged.iter_mut().find(|(host_file, _, host)| {
+                    *host_file == file_id
+                        && !host.range.is_empty()
+                        && host.range.start() == rewrite.range.start()
+                }) {
+                    let mut pieces = rewrite.pieces;
+                    pieces.extend(std::mem::take(&mut host.pieces));
+                    host.pieces = pieces;
+                    continue;
+                }
+            }
+            merged.push((file_id, file, rewrite));
+        }
+        self.rewrites = merged;
         let mut edits: Vec<(FileId, TextEdit)> = Vec::new();
         let mut idx = 0;
         while idx < self.rewrites.len() {
@@ -332,6 +577,16 @@ impl Edits {
         }
         Ok(crate::assists::group_edits(edits))
     }
+}
+
+/// 偏移所在行的缩进。
+fn line_indent(text: &str, offset: TextSize) -> String {
+    let pos = usize::from(offset).min(text.len());
+    let line_start = text[..pos].rfind('\n').map_or(0, |i| i + 1);
+    text[line_start..]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
 }
 
 fn location(db: &dyn Db, file: SourceFile, offset: TextSize) -> String {
@@ -549,6 +804,288 @@ pub(crate) fn change_signature(
     })
 }
 
+fn throws_clause_range(decl: &SyntaxNode) -> Option<TextRange> {
+    let clause = match decl.kind() {
+        SyntaxKind::METHOD_DECL => {
+            ast::MethodDecl::cast(decl.clone()).and_then(|m| m.throws_clause())
+        }
+        SyntaxKind::CONSTRUCTOR_DECL => {
+            ast::ConstructorDecl::cast(decl.clone()).and_then(|c| c.throws_clause())
+        }
+        _ => None,
+    }?;
+    Some(clause.syntax().text_range())
+}
+
+/// 光标所在的声明；光标在方法体里时不算。
+fn declaration_at(root: &SyntaxNode, offset: TextSize) -> Option<SyntaxNode> {
+    let element = root.covering_element(TextRange::empty(offset));
+    let start = match element {
+        syntax::NodeOrToken::Node(node) => node,
+        syntax::NodeOrToken::Token(token) => token.parent()?,
+    };
+    let decl = start.ancestors().find(|node| {
+        matches!(
+            node.kind(),
+            SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL
+        )
+    })?;
+    let body_start = decl
+        .children()
+        .find(|node| node.kind() == SyntaxKind::BLOCK)
+        .map(|body| body.text_range().start())
+        .unwrap_or_else(|| decl.text_range().end());
+    (offset < body_start).then_some(decl)
+}
+
+fn dialog_param_ty(param: &SigParam) -> String {
+    if param.varargs {
+        format!("{}...", param.ty)
+    } else {
+        param.ty.clone()
+    }
+}
+
+/// 接口方法的访问权限是隐式 public 的，对话框里显示 public 而不是包内可见。
+fn effective_visibility(db: &dyn Db, file: SourceFile, decl: &SyntaxNode, sig: &mut Sig) {
+    if sig.visibility.as_deref() != Some("") {
+        return;
+    }
+    let sema = Semantics::new(db);
+    if let Some(class) = sema.enclosing_class(file, decl) {
+        if class_data(db, class).is_some_and(|data| data.is_interface()) {
+            sig.visibility = Some("public".to_owned());
+        }
+    }
+}
+
+/// `java-analyzer/changeSignatureInfo` 的底层查询。
+pub(crate) fn change_signature_info(
+    db: &dyn Db,
+    position: crate::FilePosition,
+) -> Option<ChangeSignatureInfo> {
+    let file = base_db::source_file(db, position.file_id)?;
+    let root = base_db::parse(db, file).syntax_node();
+    let decl = declaration_at(&root, position.offset)?;
+    let mut sig = sig_of(&decl)?;
+    effective_visibility(db, file, &decl, &mut sig);
+    Some(ChangeSignatureInfo {
+        is_constructor: sig.is_ctor,
+        modifier: sig.visibility.unwrap_or_default(),
+        return_type: sig.ret.unwrap_or_default(),
+        method_name: sig.name,
+        parameters: sig
+            .params
+            .iter()
+            .map(|param| ChangeSignatureParameter {
+                name: param.name.clone(),
+                ty: dialog_param_ty(param),
+            })
+            .collect(),
+        exceptions: sig.throws.unwrap_or_default(),
+    })
+}
+
+fn request_param_decl(param: &ChangeSignatureParameterEdit) -> Result<String, String> {
+    let ty = param.ty.trim();
+    if ty.is_empty() {
+        return Err(base_db::tr!(
+            "形参 `{}` 没有类型",
+            "The parameter `{}` has no type",
+            param.name
+        ));
+    }
+    if !crate::rename::is_valid_identifier(&param.name) {
+        return Err(base_db::tr!(
+            "`{}` 不是合法的形参名",
+            "`{}` is not a valid parameter name",
+            param.name
+        ));
+    }
+    let (ty, varargs) = match ty.strip_suffix("...") {
+        Some(ty) => (ty.trim_end(), true),
+        None => (ty, false),
+    };
+    if ty.is_empty() {
+        return Err(base_db::tr!(
+            "形参 `{}` 没有类型",
+            "The parameter `{}` has no type",
+            param.name
+        ));
+    }
+    Ok(format!(
+        "{ty}{} {}",
+        if varargs { "..." } else { "" },
+        param.name
+    ))
+}
+
+/// `java-analyzer/changeSignature` 的底层查询：用当前文本和对话框的签名重新计算。
+pub(crate) fn change_signature_edit(
+    db: &dyn Db,
+    position: crate::FilePosition,
+    request: &ChangeSignatureRequest,
+) -> Result<SourceChange, String> {
+    let file = base_db::source_file(db, position.file_id)
+        .ok_or_else(|| base_db::tr!("找不到这个文件", "The file could not be found"))?;
+    let root = base_db::parse(db, file).syntax_node();
+    let decl = declaration_at(&root, position.offset).ok_or_else(|| {
+        base_db::tr!(
+            "光标不在方法或构造器的声明上",
+            "The caret is not on a method or constructor declaration"
+        )
+    })?;
+    let mut old = sig_of(&decl).ok_or_else(|| {
+        base_db::tr!(
+            "这个声明不能修改签名",
+            "The signature of this declaration cannot be changed"
+        )
+    })?;
+    effective_visibility(db, file, &decl, &mut old);
+    if old.is_ctor != request.is_constructor {
+        return Err(base_db::tr!(
+            "声明和请求的类型（方法 / 构造器）不一致",
+            "The declaration and the request disagree on method versus constructor"
+        ));
+    }
+    let mut seen = FxHashSet::default();
+    let mut params = Vec::with_capacity(request.parameters.len());
+    for param in &request.parameters {
+        if !seen.insert(param.name.as_str()) {
+            return Err(base_db::tr!(
+                "形参名 `{}` 重复",
+                "The parameter name `{}` is duplicated",
+                param.name
+            ));
+        }
+        params.push(request_param_decl(param)?);
+    }
+    let type_params = match decl.kind() {
+        SyntaxKind::METHOD_DECL => {
+            ast::MethodDecl::cast(decl.clone()).and_then(|method| method.type_param_list())
+        }
+        SyntaxKind::CONSTRUCTOR_DECL => {
+            ast::ConstructorDecl::cast(decl.clone()).and_then(|ctor| ctor.type_param_list())
+        }
+        _ => None,
+    }
+    .map(|list| list.syntax().text().to_string())
+    .unwrap_or_default();
+    let separator = if type_params.is_empty() { "" } else { " " };
+    let name = request.method_name.trim();
+    if !crate::rename::is_valid_identifier(name) {
+        return Err(base_db::tr!(
+            "`{}` 不是合法的方法名",
+            "`{}` is not a valid method name",
+            name
+        ));
+    }
+    let ret = if old.is_ctor {
+        if name != old.name {
+            return Err(base_db::tr!(
+                "构造器的名字不能改",
+                "A constructor cannot be renamed"
+            ));
+        }
+        String::new()
+    } else {
+        let ret = request.return_type.trim();
+        if ret.is_empty() {
+            return Err(base_db::tr!(
+                "返回类型不能为空",
+                "The return type cannot be empty"
+            ));
+        }
+        format!("{ret} ")
+    };
+    let throws = if request.exceptions.is_empty() {
+        String::new()
+    } else {
+        format!(" throws {}", request.exceptions.join(", "))
+    };
+    let head_of = |params: &[String]| {
+        format!(
+            "{type_params}{separator}{ret}{name}({}){throws}",
+            params.join(", ")
+        )
+    };
+    let required = || {
+        base_db::tr!(
+            "新的签名不是合法的 Java 声明",
+            "The new signature is not a valid Java declaration"
+        )
+    };
+    let mut head = head_of(&params);
+    let mut new = parse_header(&head).ok_or_else(required)?;
+    let matches_request = |sig: &Sig| {
+        sig.is_ctor == old.is_ctor
+            && sig.params.len() == request.parameters.len()
+            && sig
+                .params
+                .iter()
+                .zip(&request.parameters)
+                .all(|(got, want)| got.name == want.name)
+    };
+    if !matches_request(&new) {
+        return Err(required());
+    }
+    // 已有形参上的注解和 `final` 不在对话框里，重建声明时按名字 / 位置保留。
+    let mut with_modifiers = params.clone();
+    for (j, source) in map_params(&old.params, &new.params).iter().enumerate() {
+        let Some(i) = source else {
+            continue;
+        };
+        let Some(modifiers) = old.params[*i].node.modifier_list() else {
+            continue;
+        };
+        let text = modifiers.syntax().text().to_string();
+        if !text.trim().is_empty() {
+            with_modifiers[j] = format!("{} {}", text.trim(), params[j]);
+        }
+    }
+    if with_modifiers != params {
+        params = with_modifiers;
+        head = head_of(&params);
+        new = parse_header(&head).ok_or_else(required)?;
+        if !matches_request(&new) {
+            return Err(required());
+        }
+    }
+    new.visibility = Some(request.modifier.trim().to_owned());
+    new.throws = Some(
+        request
+            .exceptions
+            .iter()
+            .map(|exception| exception.trim().to_owned())
+            .collect(),
+    );
+    let mapping = map_params(&old.params, &new.params);
+    for (j, source) in mapping.iter().enumerate() {
+        if source.is_none() {
+            new.params[j].default = request.parameters[j].default_value.clone();
+        }
+    }
+    if old.same_as(&new) {
+        return Err(base_db::tr!("签名没有变化", "The signature did not change"));
+    }
+    let header = header_range(&decl).ok_or_else(|| {
+        base_db::tr!(
+            "这个声明的签名头不完整",
+            "The declaration has an incomplete signature header"
+        )
+    })?;
+    let end = throws_clause_range(&decl)
+        .map(|range| range.end())
+        .unwrap_or_else(|| header.end());
+    let range = TextRange::new(header.start(), end);
+    let current = &file.text(db)[usize::from(range.start())..usize::from(range.end())];
+    let mut refactoring = Refactoring::new(db, file, &decl, &old, &new)?;
+    if current != head {
+        refactoring = refactoring.with_decl_header(range, head);
+    }
+    refactoring.run()
+}
+
 struct Refactoring<'a> {
     db: &'a dyn Db,
     sema: Semantics<'a>,
@@ -570,6 +1107,10 @@ struct Refactoring<'a> {
     edits: Edits,
     /// 改写了形参列表的覆写方法：`(文件, 声明的范围)`。它们的方法体里，新增的形参已经可用
     rewritten_decls: Vec<(FileId, TextRange)>,
+    /// 对话框路径：把声明自己的签名头（含类型形参、返回类型、名字、形参、throws）换成新文本
+    decl_header: Option<(TextRange, String)>,
+    /// 已经整体改写过的文档注释；扫描 `{@link}` 时跳过，免得和它重叠
+    rewritten_docs: Vec<(FileId, TextRange)>,
 }
 
 impl<'a> Refactoring<'a> {
@@ -645,11 +1186,22 @@ impl<'a> Refactoring<'a> {
             private,
             edits: Edits::default(),
             rewritten_decls: Vec::new(),
+            decl_header: None,
+            rewritten_docs: Vec::new(),
         })
+    }
+
+    fn with_decl_header(mut self, range: TextRange, text: String) -> Self {
+        self.decl_header = Some((range, text));
+        self
     }
 
     fn run(mut self) -> Result<SourceChange, String> {
         let db = self.db;
+        if let Some((range, text)) = self.decl_header.take() {
+            self.edits.replace(db, self.file, range, text);
+        }
+        self.rewrite_own_visibility();
         // 被修改的声明自身：文档注释、方法体里对改了名的形参的引用
         let own_names: Vec<String> = self.old.params.iter().map(|p| p.name.clone()).collect();
         let targets: Vec<(Option<usize>, String)> = self
@@ -660,6 +1212,10 @@ impl<'a> Refactoring<'a> {
             .collect();
         let decl = self.decl.clone();
         if let Some((range, text)) = doc_rewrite(&decl, &own_names, &targets) {
+            let class_names = self.family_class_names();
+            let text =
+                rewrite_doc_links(&text, self.old, self.new, &class_names, true).unwrap_or(text);
+            self.rewritten_docs.push((self.file.file_id(db), range));
             self.edits.replace(db, self.file, range, text);
         }
         self.rename_in_own_body(&decl);
@@ -690,9 +1246,134 @@ impl<'a> Refactoring<'a> {
             }
         }
 
+        if self.new.is_ctor {
+            self.rewrite_implicit_super_calls()?;
+        }
+        if !self.params_unchanged() {
+            self.rewrite_lambdas()?;
+        }
+
         // 调用处
         self.rewrite_usages()?;
         self.edits.finish(db)
+    }
+
+    /// 子类构造器里没有写 `super(...)` / `this(...)` 时，编译器会补一个无参的 `super()`。
+    /// 构造器新增了必填形参时，把实参补进这些隐式调用。
+    fn rewrite_implicit_super_calls(&mut self) -> Result<(), String> {
+        let db = self.db;
+        for class in all_subclasses(db, self.method.class) {
+            if class == self.method.class
+                || !hir::direct_supers(db, class).contains(&self.method.class)
+            {
+                continue;
+            }
+            let Some(data) = class_data(db, class) else {
+                continue;
+            };
+            if !data.is_source || data.is_interface() {
+                continue;
+            }
+            let Some(source) = Definition::Class(class).source(db) else {
+                continue;
+            };
+            let root = base_db::parse(db, source.file).syntax_node();
+            let Some(type_decl) = root
+                .covering_element(source.full_range)
+                .ancestors()
+                .find_map(ast::TypeDecl::cast)
+            else {
+                continue;
+            };
+            let Some(body) = type_decl.body() else {
+                continue;
+            };
+            let ctors: Vec<ast::ConstructorDecl> = body
+                .syntax()
+                .children()
+                .filter_map(ast::ConstructorDecl::cast)
+                .collect();
+            if ctors.is_empty() {
+                if !self.new.fits(0) && self.constructor_wins(source.file, &[]) {
+                    return Err(base_db::tr!(
+                        "{} 没有声明构造器，无法把新的实参传给父类；请先添加一个调用 super(...) 的构造器",
+                        "{} declares no constructor, so the new arguments cannot reach the superclass; add a constructor that calls super(...)",
+                        location(db, source.file, type_decl.syntax().text_range().start())
+                    ));
+                }
+                continue;
+            }
+            for ctor in ctors {
+                if ctor
+                    .syntax()
+                    .children()
+                    .any(|node| node.kind() == SyntaxKind::EXPLICIT_CONSTRUCTOR_CALL)
+                {
+                    continue;
+                }
+                if self.new.fits(0) || !self.constructor_wins(source.file, &[]) {
+                    continue;
+                }
+                let Some(ctor_body) = ctor.body() else {
+                    continue;
+                };
+                let Some(open) = ctor_body
+                    .syntax()
+                    .first_token()
+                    .filter(|token| token.kind() == SyntaxKind::L_CURLY)
+                else {
+                    continue;
+                };
+                let Some(close) = ctor_body
+                    .syntax()
+                    .last_token()
+                    .filter(|token| token.kind() == SyntaxKind::R_CURLY)
+                else {
+                    continue;
+                };
+                let args: Vec<String> = (0..self.new.params.len())
+                    .filter(|j| !self.new.params[*j].varargs)
+                    .map(|j| self.argument_for(source.file, ctor_body.syntax(), j))
+                    .collect();
+                let call = format!("super({});", args.join(", "));
+                let text: &str = source.file.text(db);
+                let at = open.text_range().end();
+                let close_start = close.text_range().start();
+                let inner = &text[usize::from(at)..usize::from(close_start)];
+                let ctor_indent = line_indent(text, ctor.syntax().text_range().start());
+                if inner.trim().is_empty() {
+                    if inner.contains('\n') {
+                        self.edits.replace(
+                            db,
+                            source.file,
+                            TextRange::new(at, close_start),
+                            format!("\n{ctor_indent}    {call}\n{ctor_indent}"),
+                        );
+                    } else {
+                        self.edits.replace(
+                            db,
+                            source.file,
+                            TextRange::empty(at),
+                            format!(" {call} "),
+                        );
+                    }
+                    continue;
+                }
+                let insert = if inner.contains('\n') {
+                    let indent = inner
+                        .char_indices()
+                        .find(|(_, c)| !c.is_whitespace())
+                        .map(|(i, _)| line_indent(text, TextSize::from(u32::from(at) + i as u32)))
+                        .unwrap_or_else(|| format!("{ctor_indent}    "));
+                    format!("\n{indent}{call}")
+                } else {
+                    format!(" {call}")
+                };
+                self.edits
+                    .replace(db, source.file, TextRange::empty(at), insert);
+            }
+        }
+        Ok(())
     }
 
     fn is_overridable(&self) -> bool {
@@ -721,6 +1402,51 @@ impl<'a> Refactoring<'a> {
 
     fn renamed(&self) -> bool {
         self.old.name != self.new.name
+    }
+
+    fn rewrite_own_visibility(&mut self) {
+        let (Some(old), Some(new)) = (
+            self.old.visibility.as_deref(),
+            self.new.visibility.as_deref(),
+        ) else {
+            return;
+        };
+        if old == new {
+            return;
+        }
+        let decl = self.decl.clone();
+        if let Some((range, text)) = visibility_edit(self.file.text(self.db), &decl, new) {
+            self.edits.replace(self.db, self.file, range, text);
+        }
+    }
+
+    /// 覆写方法不能比基类方法更隐蔽：基类变宽时把过窄的覆写一起放宽。
+    fn rewrite_override_visibility(&mut self, file: SourceFile, decl: &SyntaxNode) {
+        let (Some(old), Some(new)) = (
+            self.old.visibility.as_deref(),
+            self.new.visibility.as_deref(),
+        ) else {
+            return;
+        };
+        if old == new || visibility_rank(&visibility_of(decl)) >= visibility_rank(new) {
+            return;
+        }
+        if let Some((range, text)) = visibility_edit(file.text(self.db), decl, new) {
+            self.edits.replace(self.db, file, range, text);
+        }
+    }
+
+    fn rewrite_override_throws(&mut self, file: SourceFile, decl: &SyntaxNode) {
+        let (Some(old), Some(new)) = (self.old.throws.as_deref(), self.new.throws.as_deref())
+        else {
+            return;
+        };
+        if old == new {
+            return;
+        }
+        if let Some((range, text)) = throws_edit(file.text(self.db), decl, new) {
+            self.edits.replace(self.db, file, range, text);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -782,6 +1508,8 @@ impl<'a> Refactoring<'a> {
         if sig.params.len() != self.old.params.len() {
             return Ok(());
         }
+        self.rewrite_override_visibility(file, decl);
+        self.rewrite_override_throws(file, decl);
         let method = ast::MethodDecl::cast(decl.clone());
         let text: &str = file.text(db);
         let slice = |r: TextRange| &text[usize::from(r.start())..usize::from(r.end())];
@@ -948,9 +1676,123 @@ impl<'a> Refactoring<'a> {
         // 文档注释
         let own_names: Vec<String> = sig.params.iter().map(|p| p.name.clone()).collect();
         if let Some((range, text)) = doc_rewrite(decl, &own_names, &names) {
+            let class_names = self.family_class_names();
+            let text =
+                rewrite_doc_links(&text, self.old, self.new, &class_names, true).unwrap_or(text);
+            self.rewritten_docs.push((file.file_id(db), range));
             self.edits.replace(db, file, range, text);
         }
         Ok(())
+    }
+
+    /// 实现这个函数式接口方法的 lambda：形参个数、顺序和显式类型跟着新签名改。
+    fn rewrite_lambdas(&mut self) -> Result<(), String> {
+        let db = self.db;
+        if self.new.is_ctor
+            || !self.is_overridable()
+            || !class_data(db, self.method.class).is_some_and(|data| data.is_interface())
+        {
+            return Ok(());
+        }
+        for file in self.search_files() {
+            db.unwind_if_revision_cancelled();
+            if !file.text(db).contains("->") {
+                continue;
+            }
+            let root = base_db::parse(db, file).syntax_node();
+            for lambda in root.descendants().filter_map(ast::LambdaExpr::cast) {
+                let expr = ast::Expr::LambdaExpr(lambda.clone());
+                let Some(ty) = self.sema.type_of_expr(file, &expr) else {
+                    continue;
+                };
+                let Some(sam) = hir::functional_method(db, &ty) else {
+                    continue;
+                };
+                if self.family.contains(&sam.id) {
+                    self.rewrite_lambda(file, &lambda);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rewrite_lambda(&mut self, file: SourceFile, lambda: &ast::LambdaExpr) {
+        let db = self.db;
+        let Some(list) = lambda.param_list() else {
+            return;
+        };
+        let params: Vec<ast::Param> = list.params().collect();
+        if params.len() != self.old.params.len() {
+            return;
+        }
+        let explicit = params.iter().any(|param| param.ty().is_some());
+        let has_parens = list
+            .syntax()
+            .children_with_tokens()
+            .any(|element| element.kind() == SyntaxKind::L_PAREN);
+        let mut used: FxHashSet<String> = params
+            .iter()
+            .filter_map(|param| param.name().map(|name| name.text().to_string()))
+            .collect();
+        for token in lambda
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .filter(|token| token.kind() == SyntaxKind::IDENT)
+        {
+            used.insert(token.text().to_string());
+        }
+        let mut parts = Vec::new();
+        let mut identity = params.len() == self.new.params.len();
+        for (j, new_param) in self.new.params.iter().enumerate() {
+            match self.mapping.get(j).copied().flatten() {
+                Some(i) => {
+                    let param = &params[i];
+                    let new_ty = param.ty().is_some().then(|| {
+                        if new_param.varargs {
+                            format!("{}[]", new_param.ty)
+                        } else {
+                            new_param.ty.clone()
+                        }
+                    });
+                    let text = lambda_param_text(param, new_ty.as_deref());
+                    identity &= i == j && text == param.syntax().text().to_string();
+                    parts.push(text);
+                }
+                None => {
+                    identity = false;
+                    let mut name = new_param.name.clone();
+                    let mut n = 2;
+                    while used.contains(&name) {
+                        name = format!("{}{n}", new_param.name);
+                        n += 1;
+                    }
+                    used.insert(name.clone());
+                    parts.push(match explicit {
+                        true => {
+                            let ty = if new_param.varargs {
+                                format!("{}[]", new_param.ty)
+                            } else {
+                                new_param.ty.clone()
+                            };
+                            format!("{ty} {name}")
+                        }
+                        false => name,
+                    });
+                }
+            }
+        }
+        if identity {
+            return;
+        }
+        let needs_parens = has_parens || parts.len() != 1 || explicit;
+        let replacement = if needs_parens {
+            format!("({})", parts.join(", "))
+        } else {
+            parts.join(", ")
+        };
+        self.edits
+            .replace(db, file, list.syntax().text_range(), replacement);
     }
 
     // -----------------------------------------------------------------------
@@ -974,6 +1816,39 @@ impl<'a> Refactoring<'a> {
             .collect()
     }
 
+    /// 其它文件里的 `{@link #scale(double)}`。
+    fn rewrite_doc_references(&mut self, file: SourceFile, root: &SyntaxNode) {
+        let db = self.db;
+        let class_names = self.family_class_names();
+        let docs: Vec<syntax::SyntaxToken> = root
+            .descendants_with_tokens()
+            .filter_map(|element| element.into_token())
+            .filter(|token| token.kind() == SyntaxKind::DOC_COMMENT)
+            .collect();
+        for doc in docs {
+            if self
+                .rewritten_docs
+                .iter()
+                .any(|(f, range)| *f == file.file_id(db) && range.contains_range(doc.text_range()))
+            {
+                continue;
+            }
+            let text = doc.text();
+            if !text.contains("{@link") {
+                continue;
+            }
+            let unqualified_ok = doc
+                .parent()
+                .and_then(|parent| self.sema.enclosing_class(file, &parent))
+                .is_some_and(|class| self.relates_class(class));
+            if let Some(new_text) =
+                rewrite_doc_links(text, self.old, self.new, &class_names, unqualified_ok)
+            {
+                self.edits.replace(db, file, doc.text_range(), new_text);
+            }
+        }
+    }
+
     fn rewrite_usages(&mut self) -> Result<(), String> {
         let db = self.db;
         let name = if self.new.is_ctor {
@@ -988,6 +1863,7 @@ impl<'a> Refactoring<'a> {
                 continue;
             }
             let root = base_db::parse(db, file).syntax_node();
+            self.rewrite_doc_references(file, &root);
             for (offset, _) in text.match_indices(name.as_str()) {
                 let Some(token) = root
                     .token_at_offset(TextSize::from(offset as u32))
@@ -1065,6 +1941,7 @@ impl<'a> Refactoring<'a> {
                         self.new.name.as_str(),
                     );
                 }
+                self.rewrite_type_args(file, &call)?;
                 self.rewrite_args(file, call.syntax(), call.arg_list(), &args, None)
             }
             SyntaxKind::METHOD_REF => {
@@ -1287,6 +2164,18 @@ impl<'a> Refactoring<'a> {
     // 是不是对这个方法的调用
     // -----------------------------------------------------------------------
 
+    fn family_class_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .family_classes
+            .iter()
+            .filter_map(|class| class_data(self.db, *class).map(|data| data.name.to_string()))
+            .collect();
+        names.push(self.class_name.to_string());
+        names.sort();
+        names.dedup();
+        names
+    }
+
     fn relates_class(&self, class: ClassId) -> bool {
         self.family_classes
             .iter()
@@ -1403,6 +2292,30 @@ impl<'a> Refactoring<'a> {
     // -----------------------------------------------------------------------
     // 实参
     // -----------------------------------------------------------------------
+
+    /// 方法不再是泛型时去掉调用处的显式类型实参；类型形参个数变了却仍是泛型时无法自动补全。
+    fn rewrite_type_args(
+        &mut self,
+        file: SourceFile,
+        call: &ast::MethodCall,
+    ) -> Result<(), String> {
+        if self.old.type_params.len() == self.new.type_params.len() {
+            return Ok(());
+        }
+        let Some(list) = call.type_arg_list() else {
+            return Ok(());
+        };
+        if self.new.type_params.is_empty() {
+            self.edits
+                .replace(self.db, file, list.syntax().text_range(), "");
+            return Ok(());
+        }
+        Err(base_db::tr!(
+            "{} 处的显式类型实参和新的类型形参个数对不上，请手动调整",
+            "The explicit type arguments at {} do not match the new type parameters; adjust them manually",
+            location(self.db, file, call.syntax().text_range().start())
+        ))
+    }
 
     /// 按新签名改写一次调用的实参。`insert_at`：没有实参列表时（枚举常量）在哪里补上括号。
     fn rewrite_args(
@@ -1553,6 +2466,12 @@ impl<'a> Refactoring<'a> {
         let name = &self.new.params[j].name;
         let ty = &self.new_tys[j];
         let offset = call.text_range().start();
+        // 对话框为新增形参填的默认值优先
+        if let Some(default) = &self.new.params[j].default {
+            if !default.trim().is_empty() {
+                return default.trim().to_owned();
+            }
+        }
         // 在一个同样加上了这个形参的覆写方法里（比如 `super.f(...)`）：直接传它
         let file_id = file.file_id(db);
         if self
@@ -1701,6 +2620,30 @@ fn separator_of(text: &str, ranges: &[TextRange]) -> String {
     }
 }
 
+/// lambda 的一个形参：保留修饰符、名字和数组维度，按需要换掉类型。
+fn lambda_param_text(param: &ast::Param, new_ty: Option<&str>) -> String {
+    let mut out = String::new();
+    if let Some(modifiers) = param.modifier_list() {
+        let text = modifiers.syntax().text().to_string();
+        if !text.trim().is_empty() {
+            out.push_str(text.trim());
+            out.push(' ');
+        }
+    }
+    if let Some(ty) = param.ty() {
+        match new_ty {
+            Some(new_ty) => out.push_str(new_ty),
+            None => out.push_str(&ty.syntax().text().to_string()),
+        }
+        out.push(' ');
+    }
+    if let Some(name) = param.name() {
+        out.push_str(&name.text());
+    }
+    out.push_str(&"[]".repeat(param.extra_dims()));
+    out
+}
+
 /// 写在覆写方法里的新形参类型：类型原文，可变参数加上 `...`。
 fn param_type_text(param: &SigParam) -> String {
     if param.varargs {
@@ -1708,6 +2651,180 @@ fn param_type_text(param: &SigParam) -> String {
     } else {
         param.ty.trim().to_owned()
     }
+}
+
+fn next_doc_tag(text: &str) -> Option<(usize, usize)> {
+    ["{@linkplain", "{@link"]
+        .iter()
+        .filter_map(|tag| text.find(tag).map(|at| (at, tag.len())))
+        .min_by_key(|(at, _)| *at)
+}
+
+fn doc_type(text: &str) -> String {
+    let mut text = normalize(text);
+    if let Some(rest) = text.strip_prefix("final") {
+        text = rest.trim_start().to_owned();
+    }
+    if let Some(rest) = text.strip_suffix("...") {
+        text = format!("{rest}[]");
+    }
+    text
+}
+
+fn same_doc_type(doc: &str, old_ty: &str, old_varargs: bool) -> bool {
+    let a = doc_type(doc);
+    let b = doc_type(&if old_varargs {
+        format!("{old_ty}...")
+    } else {
+        old_ty.to_owned()
+    });
+    if a == b {
+        return true;
+    }
+    let simple = |text: &str| text.rsplit('.').next().unwrap_or(text).to_owned();
+    simple(&a) == simple(&b)
+}
+
+fn split_doc_params(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(text[start..i].trim().to_owned());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = text[start..].trim();
+    if !last.is_empty() {
+        parts.push(last.to_owned());
+    }
+    parts
+}
+
+/// 改写一个 `{@link}` / `{@linkplain}` 的内容；不是指向这个方法的引用时返回 `None`。
+fn rewrite_doc_reference(
+    content: &str,
+    old: &Sig,
+    new: &Sig,
+    class_names: &[String],
+    unqualified_ok: bool,
+) -> Option<String> {
+    let leading = content.len() - content.trim_start().len();
+    let body = &content[leading..];
+    if body.is_empty() {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut ref_end = body.len();
+    for (i, c) in body.char_indices() {
+        match c {
+            '(' | '<' => depth += 1,
+            ')' | '>' => depth -= 1,
+            c if c.is_whitespace() && depth <= 0 => {
+                ref_end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let reference = &body[..ref_end];
+    let label = &body[ref_end..];
+    let (qualifier, member) = match reference.find('#') {
+        Some(at) => (&reference[..at], &reference[at + 1..]),
+        None => ("", reference),
+    };
+    if !qualifier.is_empty() {
+        let last = qualifier.rsplit('.').next().unwrap_or(qualifier);
+        if !class_names.iter().any(|name| name == last) {
+            return None;
+        }
+    } else if !(unqualified_ok || old.is_ctor && member.starts_with(old.name.as_str())) {
+        return None;
+    }
+    let (name, params) = match member.find('(') {
+        Some(open) if member.ends_with(')') => {
+            let inner = &member[open + 1..member.len() - 1];
+            (member[..open].trim(), Some(split_doc_params(inner)))
+        }
+        _ => (member.trim(), None),
+    };
+    if name != old.name {
+        return None;
+    }
+    if let Some(params) = &params {
+        if params.len() != old.params.len()
+            || !params
+                .iter()
+                .zip(&old.params)
+                .all(|(doc, param)| same_doc_type(doc, &param.ty, param.varargs))
+        {
+            return None;
+        }
+    }
+    let new_name = if old.name != new.name {
+        new.name.as_str()
+    } else {
+        name
+    };
+    let member_text = match params {
+        Some(_) => {
+            let types: Vec<String> = new.params.iter().map(dialog_param_ty).collect();
+            format!("{new_name}({})", types.join(", "))
+        }
+        None => new_name.to_owned(),
+    };
+    let new_reference = if !qualifier.is_empty() {
+        format!("{qualifier}#{member_text}")
+    } else if reference.contains('#') {
+        format!("#{member_text}")
+    } else {
+        member_text
+    };
+    if new_reference == reference {
+        return None;
+    }
+    Some(format!("{}{new_reference}{label}", &content[..leading]))
+}
+
+/// 文档注释里的内联链接：参数表能对上旧签名时，名字和参数类型跟着新签名改。
+fn rewrite_doc_links(
+    doc: &str,
+    old: &Sig,
+    new: &Sig,
+    class_names: &[String],
+    unqualified_ok: bool,
+) -> Option<String> {
+    let mut out = String::with_capacity(doc.len());
+    let mut pos = 0;
+    let mut changed = false;
+    while let Some((start, tag_len)) = next_doc_tag(&doc[pos..]) {
+        let start = pos + start;
+        out.push_str(&doc[pos..start]);
+        let Some(end) = doc[start..].find('}').map(|at| start + at) else {
+            out.push_str(&doc[start..]);
+            return changed.then_some(out);
+        };
+        let content_start = start + tag_len;
+        let content = &doc[content_start..end];
+        match rewrite_doc_reference(content, old, new, class_names, unqualified_ok) {
+            Some(content) => {
+                changed = true;
+                out.push_str(&doc[start..content_start]);
+                out.push_str(&content);
+            }
+            None => out.push_str(&doc[start..end]),
+        }
+        out.push('}');
+        pos = end + 1;
+    }
+    out.push_str(&doc[pos..]);
+    changed.then_some(out)
 }
 
 /// 改写文档注释里的 `@param`：按新的形参顺序排列，改名的换成新名字，删掉的去掉，新增的补上

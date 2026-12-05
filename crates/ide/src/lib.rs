@@ -66,7 +66,10 @@ pub use crate::{
         RefactorSeverity,
     },
     beans::{BeanMarker, BeanMarkerDirection, BeanMarkerTarget},
-    change_signature::SignatureUpdate,
+    change_signature::{
+        ChangeSignatureInfo, ChangeSignatureParameter, ChangeSignatureParameterEdit,
+        ChangeSignatureRequest, SignatureUpdate,
+    },
     code_lens::{CodeLens, CodeLensKind},
     formatting::{BlankLineOptions, BraceStyle, FormatOptions, SpacingOptions},
     hierarchy::CallItem,
@@ -754,6 +757,23 @@ impl Analysis {
         tracker: &SignatureTracker,
     ) -> Cancellable<Option<SignatureUpdate>> {
         self.with_db(|db| change_signature::change_signature(db, range, tracker))
+    }
+
+    /// 修改签名对话框要显示的当前签名。
+    pub fn change_signature_info(
+        &self,
+        position: FilePosition,
+    ) -> Cancellable<Option<ChangeSignatureInfo>> {
+        self.with_db(|db| change_signature::change_signature_info(db, position))
+    }
+
+    /// 按对话框里的新签名重新计算修改；服务器不保存 Info 的状态。
+    pub fn change_signature_edit(
+        &self,
+        position: FilePosition,
+        request: &ChangeSignatureRequest,
+    ) -> Cancellable<Result<SourceChange, String>> {
+        self.with_db(|db| change_signature::change_signature_edit(db, position, request))
     }
 
     /// 文件 `file_id` 的 `range` 即将被替换成长度为 `insert_len` 的文本：先让签名记录看一眼

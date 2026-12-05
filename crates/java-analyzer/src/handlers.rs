@@ -1654,6 +1654,91 @@ fn extract_problem(problem: ide::RefactorProblem) -> lsp_ext::RefactorProblem {
     }
 }
 
+/// `java-analyzer/changeSignatureInfo`：对话框需要的当前签名。
+pub fn change_signature_info(
+    snap: Snapshot,
+    params: lsp_ext::ChangeSignatureInfoParams,
+) -> anyhow::Result<Option<lsp_ext::ChangeSignatureInfoResult>> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let Some(info) = snap.analysis.change_signature_info(position)? else {
+        return Ok(None);
+    };
+    Ok(Some(lsp_ext::ChangeSignatureInfoResult {
+        is_constructor: info.is_constructor,
+        modifier: info.modifier,
+        return_type: info.return_type,
+        method_name: info.method_name,
+        parameters: info
+            .parameters
+            .into_iter()
+            .map(|param| lsp_ext::ChangeSignatureParameter {
+                name: param.name,
+                type_name: param.ty,
+            })
+            .collect(),
+        exceptions: info.exceptions,
+    }))
+}
+
+/// `java-analyzer/changeSignature`：按对话框的签名重新计算编辑，不保存 Info 的状态。
+pub fn change_signature(
+    snap: Snapshot,
+    params: lsp_ext::ChangeSignatureParams,
+) -> anyhow::Result<lsp_ext::ChangeSignatureResult> {
+    let (position, _doc) = position(
+        &snap,
+        &lsp::TextDocumentPositionParams {
+            text_document: params.text_document,
+            position: params.position,
+        },
+    )?;
+    let request = ide::ChangeSignatureRequest {
+        is_constructor: params.is_constructor,
+        modifier: params.modifier,
+        return_type: params.return_type,
+        method_name: params.method_name,
+        parameters: params
+            .parameters
+            .into_iter()
+            .map(|param| ide::ChangeSignatureParameterEdit {
+                name: param.name,
+                ty: param.type_name,
+                default_value: param.default_value,
+            })
+            .collect(),
+        exceptions: params.exceptions,
+    };
+    let result = match snap.analysis.change_signature_edit(position, &request)? {
+        Ok(change) if !change.is_empty() => lsp_ext::ChangeSignatureResult {
+            edit: Some(proto::workspace_edit(&snap, &change)?),
+            problems: Vec::new(),
+        },
+        Ok(_) => change_signature_error(base_db::trs!(
+            "签名没有变化",
+            "The signature did not change"
+        )),
+        Err(message) => change_signature_error(&message),
+    };
+    Ok(result)
+}
+
+fn change_signature_error(message: &str) -> lsp_ext::ChangeSignatureResult {
+    lsp_ext::ChangeSignatureResult {
+        edit: None,
+        problems: vec![lsp_ext::RefactorProblem {
+            severity: lsp_ext::RefactorSeverity::Error,
+            message: message.to_owned(),
+            location: None,
+        }],
+    }
+}
+
 #[cfg(test)]
 mod path_tests {
     use std::path::Path;

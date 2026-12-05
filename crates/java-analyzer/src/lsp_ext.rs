@@ -234,3 +234,82 @@ pub enum RefactorSeverity {
     Error,
     Warning,
 }
+
+/// 对话框驱动的修改签名：`Info` 返回当前签名，`changeSignature` 返回编辑和问题。
+/// 服务器不保存状态：`Edit` 必须由当前文档内容重新计算，不依赖 `Info` 被调用过。
+pub enum ChangeSignatureInfo {}
+pub enum ChangeSignature {}
+
+impl lsp_types::request::Request for ChangeSignatureInfo {
+    type Params = ChangeSignatureInfoParams;
+    type Result = Option<ChangeSignatureInfoResult>;
+    const METHOD: &'static str = "java-analyzer/changeSignatureInfo";
+}
+
+impl lsp_types::request::Request for ChangeSignature {
+    type Params = ChangeSignatureParams;
+    type Result = ChangeSignatureResult;
+    const METHOD: &'static str = "java-analyzer/changeSignature";
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSignatureInfoParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSignatureInfoResult {
+    pub is_constructor: bool,
+    /// `public`、`protected`、`private`，包内可见时为空
+    pub modifier: String,
+    /// 构造器为空
+    pub return_type: String,
+    pub method_name: String,
+    pub parameters: Vec<ChangeSignatureParameter>,
+    pub exceptions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSignatureParameter {
+    pub name: String,
+    /// 类型原文；可变参数以 `...` 结尾
+    #[serde(rename = "type")]
+    pub type_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSignatureParams {
+    pub text_document: TextDocumentIdentifier,
+    pub position: Position,
+    #[serde(default)]
+    pub is_constructor: bool,
+    pub modifier: String,
+    pub return_type: String,
+    pub method_name: String,
+    pub parameters: Vec<ChangeSignatureParameterEdit>,
+    #[serde(default)]
+    pub exceptions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSignatureParameterEdit {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// 只有新增的形参需要：调用处传入的默认实参
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeSignatureResult {
+    pub edit: Option<WorkspaceEdit>,
+    pub problems: Vec<RefactorProblem>,
+}
