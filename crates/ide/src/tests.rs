@@ -1272,6 +1272,238 @@ fn assist_add_import_keeps_jdk_class_among_many_same_named_classes() {
     );
 }
 
+/// 光标处所有导入建议里的类名，按提供的顺序。
+fn import_candidates(fx: &Fixture) -> Vec<String> {
+    let (_, file_id, offset) = fx.position();
+    let range = crate::FileRange {
+        file_id,
+        range: TextRange::empty(offset),
+    };
+    crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .filter(|a| a.id == "add_import")
+        .map(|a| a.label.rsplit(' ').next().unwrap().to_owned())
+        .collect()
+}
+
+/// 未解析的简单名限定了成员访问时，声明了这个静态成员的同名类排在最前；
+/// 别的同名类仍然提供，纯类型用法和找不到成员时保持原来的顺序。
+#[test]
+fn assist_add_import_prefers_class_declaring_the_accessed_static_member() {
+    let classes = r#"
+//- /com/mysql/Schema.java
+package com.mysql;
+public class Schema { public static class Validation { public int level() { return 0; } } }
+//- /jakarta/validation/Validation.java
+package jakarta.validation;
+public class Validation {
+    public static Object buildDefaultValidatorFactory() { return null; }
+    public static final int VERSION = 3;
+    public static class Config {}
+    public void instanceOnly() {}
+}
+//- /org/apache/el/Validation.java
+package org.apache.el;
+public class Validation { public static boolean isIdentifier(String s) { return true; } }
+"#;
+    let candidates = |body: &str| {
+        let fx = fixture(&format!(
+            "{classes}//- /app/Main.java\npackage app;\n\nclass Main {{\n{body}\n}}\n"
+        ));
+        import_candidates(&fx)
+    };
+    let original = [
+        "com.mysql.Schema.Validation",
+        "jakarta.validation.Validation",
+        "org.apache.el.Validation",
+    ];
+    let jakarta_first = [
+        "jakarta.validation.Validation",
+        "com.mysql.Schema.Validation",
+        "org.apache.el.Validation",
+    ];
+    // 静态方法、静态字段、成员类型
+    for body in [
+        "    Object f() { return Valid$0ation.buildDefaultValidatorFactory(); }",
+        "    int f() { return Valid$0ation.VERSION; }",
+        "    Object f() { return Valid$0ation.Config.class; }",
+    ] {
+        assert_eq!(candidates(body), jakarta_first, "{body}");
+    }
+    assert_eq!(
+        candidates("    boolean f() { return Valid$0ation.isIdentifier(\"x\"); }"),
+        [
+            "org.apache.el.Validation",
+            "com.mysql.Schema.Validation",
+            "jakarta.validation.Validation",
+        ]
+    );
+    // 实例方法、谁都没有的成员、纯类型用法：不提供额外的信号
+    for body in [
+        "    void f() { Valid$0ation.instanceOnly(); }",
+        "    void f() { Valid$0ation.nothing(); }",
+        "    Valid$0ation v;",
+        "    void f(Valid$0ation v) { v.level(); }",
+    ] {
+        assert_eq!(candidates(body), original, "{body}");
+    }
+}
+
+/// 只认 public 类自己声明的 public static 成员；有一个候选说不准（有父类型、导入名对应两个类）
+/// 就整体保持原来的顺序。只在原来的前 8 个里调整，导入名相同的类只出现一次。
+#[test]
+fn assist_add_import_static_member_signal_respects_access_and_cap() {
+    let candidates = |classes: &str, body: &str| {
+        let fx = fixture(&format!(
+            "{classes}//- /app/Main.java\npackage app;\n\nclass Main {{\n{body}\n}}\n"
+        ));
+        import_candidates(&fx)
+    };
+    // 父类的 private 实例字段不继承，接口常量继承；另一个候选的字段是 private 的
+    let field = r#"
+//- /a/Parent.java
+package a;
+class Parent { private int X; }
+//- /a/I.java
+package a;
+interface I { int X = 1; }
+//- /a/Probe.java
+package a;
+public class Probe extends Parent implements I {}
+//- /b/Probe.java
+package b;
+public class Probe { private static int X; }
+"#;
+    assert_eq!(
+        candidates(field, "    int f() { return Pro$0be.X; }"),
+        ["a.Probe", "b.Probe"]
+    );
+    // 父类的泛型实例方法和静态重载代换后签名相同
+    let generic = r#"
+//- /a/Parent.java
+package a;
+public class Parent<T> { private void m(T t) {} public static void m(String t) {} }
+//- /a/Probe.java
+package a;
+public class Probe extends Parent<String> {}
+//- /b/Probe.java
+package b;
+public class Probe { private static void m(String t) {} }
+"#;
+    assert_eq!(
+        candidates(generic, "    void f() { Pro$0be.m(\"x\"); }"),
+        ["a.Probe", "b.Probe"]
+    );
+    // 继承来的静态方法合法，另一个候选的同名方法参数个数不对：不看父类型，所以照旧
+    let inherited = r#"
+//- /a/Base.java
+package a;
+public class Base { public static void m() {} }
+//- /a/Probe.java
+package a;
+public class Probe extends Base {}
+//- /b/Probe.java
+package b;
+public class Probe { public static void m(int x) {} }
+"#;
+    assert_eq!(
+        candidates(inherited, "    void f() { Pro$0be.m(); }"),
+        ["a.Probe", "b.Probe"]
+    );
+    // 非 public 的类、外层类非 public 的嵌套类不算
+    let hidden = r#"
+//- /a/Probe.java
+package a;
+public class Probe {}
+//- /b/Probe.java
+package b;
+class Probe { public static void m() {} }
+//- /c/Outer.java
+package c;
+class Outer { public static class Probe { public static void m() {} } }
+"#;
+    assert_eq!(
+        candidates(hidden, "    void f() { Pro$0be.m(); }"),
+        ["a.Probe", "b.Probe", "c.Outer.Probe"]
+    );
+    // 没有接口的枚举只多出 `values()`、`valueOf()`，确定没有别的同名成员
+    let enums = r#"
+//- /a/Probe.java
+package a;
+public enum Probe { ONE }
+//- /b/Probe.java
+package b;
+public class Probe { public static void m() {} }
+"#;
+    assert_eq!(
+        candidates(enums, "    void f() { Pro$0be.m(); }"),
+        ["b.Probe", "a.Probe"]
+    );
+    assert_eq!(
+        candidates(enums, "    void f() { Pro$0be.values(); }"),
+        ["a.Probe", "b.Probe"]
+    );
+    // 枚举从 `Enum` 继承成员类型 `EnumDesc`
+    let enum_desc = r#"
+//- /a/Probe.java
+package a;
+public enum Probe { ONE }
+//- /b/Probe.java
+package b;
+public class Probe { public static class EnumDesc {} }
+"#;
+    assert_eq!(
+        candidates(
+            enum_desc,
+            "    Class<?> f() { return Pro$0be.EnumDesc.class; }"
+        ),
+        ["a.Probe", "b.Probe"]
+    );
+    // 接口的静态方法不继承
+    let interface = r#"
+//- /a/I.java
+package a;
+public interface I { static void m() {} }
+//- /a/Probe.java
+package a;
+public class Probe implements I {}
+//- /b/Probe.java
+package b;
+public class Probe { public static void m() {} }
+"#;
+    assert_eq!(
+        candidates(interface, "    void f() { Pro$0be.m(); }"),
+        ["a.Probe", "b.Probe"]
+    );
+    // 第 9 个候选声明了成员也不挤掉原来的第 8 个
+    let mut many = String::new();
+    for c in 'a'..='i' {
+        let body = if c == 'i' {
+            "public static void m() {}"
+        } else {
+            ""
+        };
+        many.push_str(&format!(
+            "//- /{c}/Probe.java\npackage {c};\npublic class Probe {{ {body} }}\n"
+        ));
+    }
+    let expected: Vec<String> = ('a'..='h').map(|c| format!("{c}.Probe")).collect();
+    assert_eq!(candidates(&many, "    void f() { Pro$0be.m(); }"), expected);
+    // `a.B.Probe` 和 `a$B.Probe` 导入名相同
+    let dollar = r#"
+//- /a/B/Probe.java
+package a.B;
+public class Probe { public static void m() {} }
+//- /a$B/Probe.java
+package a$B;
+public class Probe {}
+"#;
+    assert_eq!(
+        candidates(dollar, "    void f() { Pro$0be.m(); }"),
+        ["a.B.Probe"]
+    );
+}
+
 #[test]
 fn assist_organize_imports() {
     let fx = fixture(

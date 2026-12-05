@@ -1500,6 +1500,81 @@ fn decode_semantic_tokens(text: &str, data: &Value) -> Vec<(String, u64)> {
     res
 }
 
+/// 同名类一部分在依赖库（含嵌套类）、一部分在源码里：限定静态方法调用的那个名字，
+/// 导入建议把声明了这个静态方法的库类排在最前，纯类型用法保持原来的顺序。
+#[test]
+fn add_import_prefers_library_class_declaring_the_called_static_method() {
+    let main = "package app;\n\nclass Main {\n    Validation kept;\n    Object f() { return Validation.buildDefaultValidatorFactory(); }\n}\n";
+    let project = TempProject::new(&[
+        (
+            "java-analyzer.toml",
+            "[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/deps.jar\"]\n",
+        ),
+        ("app/src/app/Main.java", main),
+        (
+            "app/src/org/apache/el/Validation.java",
+            "package org.apache.el;\n\npublic class Validation {\n    public static boolean isIdentifier(String s) { return true; }\n}\n",
+        ),
+    ]);
+    write_jar(
+        &project.path("lib/deps.jar"),
+        &[
+            ("com/mysql/Schema.class", class_bytes("com/mysql/Schema")),
+            (
+                "com/mysql/Schema$Validation.class",
+                class_bytes("com/mysql/Schema$Validation"),
+            ),
+            (
+                "jakarta/validation/Validation.class",
+                class_bytes_with_static_method(
+                    "jakarta/validation/Validation",
+                    "buildDefaultValidatorFactory",
+                    "()Ljava/lang/Object;",
+                ),
+            ),
+        ],
+    );
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    // 等导入完成
+    client.request_raw(
+        "java-analyzer/classFile",
+        json!({ "binaryName": "jakarta.validation.Validation" }),
+    );
+    let url = project.url("app/src/app/Main.java");
+    client.open(&url, main);
+    let imports = |client: &mut Client, needle: &str| -> Vec<String> {
+        code_actions_at(client, &url, main, needle)
+            .iter()
+            .filter_map(|a| a["title"].as_str())
+            .filter_map(|t| t.rsplit(' ').next())
+            // JDK 内部也有同名嵌套类（`com.sun.tools.javac.util.Convert.Validation`），随 JDK 版本而变
+            .filter(|name| name.ends_with(".Validation") && !name.starts_with("com.sun."))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(
+        imports(&mut client, "Validation.build"),
+        [
+            "jakarta.validation.Validation",
+            "com.mysql.Schema.Validation",
+            "org.apache.el.Validation",
+        ]
+    );
+    assert_eq!(
+        imports(&mut client, "Validation kept"),
+        [
+            "com.mysql.Schema.Validation",
+            "jakarta.validation.Validation",
+            "org.apache.el.Validation",
+        ]
+    );
+    client.shutdown();
+}
+
 #[test]
 fn default_library_marks_only_jdk_references() {
     let project = TempProject::new(&[
